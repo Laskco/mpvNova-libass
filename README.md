@@ -9,12 +9,12 @@ A fork of [libass](https://github.com/libass/libass) with subtitle-rendering imp
 
 ## Changes
 
-- Multi-threaded subtitle event rendering and sliced blur execution.
-- Transparent-plateau and static-plateau event caching to skip redundant frame work.
-- Faster vector-clip compositing, shadow reuse, small-blur fast paths, and less processing of large off-screen effects.
+- Multi-threaded subtitle event rendering (adaptive dispatch with affinity-first work stealing) and work-based sliced blur execution.
+- ARM64 and 32-bit ARMv7 NEON SIMD optimizations for 2D/3D/clipped outline transforms, rasterization, and blur filters.
+- Transparent-plateau, static-plateau, and exact-mode event caching to skip redundant frame work.
+- Faster vector-clip compositing, shadow reuse, small-blur fast paths, bounded scratch buffer reuse, and less processing of large off-screen effects.
 - Per-glyph cached outline LOD and contour simplification for Performance (`1`) and Ultra (`2`) edge modes.
-- Age-based stale cache trimming above a warm floor to keep RAM bounded after heavy openings.
-- Upstream parser and memory-safety fixes.
+- Faster ASS tag/number parsing and age-based stale cache trimming above a warm floor to keep RAM bounded after heavy openings.
 
 ## Before and After
 
