@@ -254,6 +254,13 @@ void ass_set_cache_limits(ASS_Renderer *render_priv, int glyph_max,
     render_priv->cache.composite_max_size = composite_cache;
     render_priv->cache.growth = 1;
     render_priv->cache.returned = 0;
+    if (bitmap_cache) {
+        ass_cache_stop_watch_returns(render_priv->cache.bitmap_cache);
+        ass_cache_stop_watch_returns(render_priv->cache.composite_cache);
+    } else {
+        ass_cache_watch_returns(render_priv->cache.bitmap_cache, 13);
+        ass_cache_watch_returns(render_priv->cache.composite_cache, 13);
+    }
 #ifdef ASS_EVENT_THREADS
     ass_event_pool_cache_limits(render_priv);
 #endif

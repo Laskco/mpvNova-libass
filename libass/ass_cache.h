@@ -68,7 +68,7 @@ typedef struct {
 typedef struct {
     bool valid;
     ASS_Outline outline[2];
-    OutlineLod lod[OUTLINE_LOD_SLOTS];
+    OutlineLod *lod;
     uint8_t lod_next;
     ASS_Rect cbox;  // bounding box of all control points
     int advance;    // 26.6, advance distance to the next outline in line
@@ -132,6 +132,7 @@ typedef struct
     CacheItemDestructor destruct_func;
     size_t key_size;
     size_t value_size;
+    unsigned initial_buckets;
 } CacheDesc;
 
 Cache *ass_cache_create(const CacheDesc *desc);
@@ -146,6 +147,7 @@ void ass_cache_cut_unused(Cache *cache, unsigned frames);
 void ass_cache_cut_stale(Cache *cache, size_t max_size, size_t warm_floor,
                          unsigned frames);
 bool ass_cache_watch_returns(Cache *cache, unsigned slots_log2);
+void ass_cache_stop_watch_returns(Cache *cache);
 size_t ass_cache_take_returned(Cache *cache);
 void ass_cache_empty(Cache *cache);
 void ass_cache_done(Cache *cache);

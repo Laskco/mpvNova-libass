@@ -72,7 +72,7 @@ static uint64_t event_elapsed_ns(uint64_t start, uint64_t end)
 #include "ass_priv.h"
 #include "ass_shaper.h"
 
-#define MAX_GLYPHS_INITIAL 1024
+#define MAX_GLYPHS_INITIAL 128
 #define MAX_LINES_INITIAL 64
 #define MAX_BITMAPS_INITIAL 16
 #define MAX_SUB_BITMAPS_INITIAL 64
@@ -2087,11 +2087,17 @@ static const ASS_Outline *select_outline_lod(OutlineHashValue *ov,
     while ((uint32_t) tol <= (clamped >> 1))
         tol <<= 1;
 
-    for (int i = 0; i < OUTLINE_LOD_SLOTS; i++) {
-        if (ov->lod[i].tol == tol) {
-            *pre_simplified = true;
-            return ov->lod[i].outline;
+    if (ov->lod) {
+        for (int i = 0; i < OUTLINE_LOD_SLOTS; i++) {
+            if (ov->lod[i].tol == tol) {
+                *pre_simplified = true;
+                return ov->lod[i].outline;
+            }
         }
+    } else {
+        ov->lod = calloc(OUTLINE_LOD_SLOTS, sizeof(*ov->lod));
+        if (!ov->lod)
+            return ov->outline;
     }
 
     int slot = ov->lod_next % OUTLINE_LOD_SLOTS;
@@ -4310,6 +4316,10 @@ static void effective_cache_budgets(ASS_Renderer *priv, CacheStore *cache,
             cache->returned = 0;
             grown = FFMIN(scale * cache->growth, 1);
         }
+        if (grown >= 1 && priv->settings.frame_width > 0 && priv->settings.frame_height > 0) {
+            ass_cache_stop_watch_returns(cache->bitmap_cache);
+            ass_cache_stop_watch_returns(cache->composite_cache);
+        }
         bitmap_max = BITMAP_CACHE_MAX_SIZE * grown;
         composite_max = COMPOSITE_CACHE_MAX_SIZE * grown;
     }
@@ -4693,6 +4703,16 @@ static void refresh_pool_adaptive_budgets(struct ass_event_pool *pool, bool upda
                             &pool->bitmap_budget, &pool->composite_budget);
     owner->cache.bitmap_max_size = saved_bm;
     owner->cache.composite_max_size = saved_comp;
+    if (pool->bitmap_budget >= BITMAP_CACHE_MAX_SIZE &&
+        owner->settings.frame_width > 0 && owner->settings.frame_height > 0) {
+        for (int i = 0; i < pool->count; i++) {
+            ASS_Renderer *w = pool->workers[i].renderer;
+            if (w) {
+                ass_cache_stop_watch_returns(w->cache.bitmap_cache);
+                ass_cache_stop_watch_returns(w->cache.composite_cache);
+            }
+        }
+    }
 }
 
 void ass_event_pool_cache_limits(ASS_Renderer *renderer)

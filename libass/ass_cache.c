@@ -76,7 +76,8 @@ const CacheDesc font_cache_desc = {
     .construct_func = ass_font_construct,
     .destruct_func = font_destruct,
     .key_size = sizeof(ASS_FontDesc),
-    .value_size = sizeof(ASS_Font)
+    .value_size = sizeof(ASS_Font),
+    .initial_buckets = 32
 };
 
 
@@ -107,7 +108,8 @@ const CacheDesc bitmap_cache_desc = {
     .construct_func = ass_bitmap_construct,
     .destruct_func = bitmap_destruct,
     .key_size = sizeof(BitmapHashKey),
-    .value_size = sizeof(Bitmap)
+    .value_size = sizeof(Bitmap),
+    .initial_buckets = 256
 };
 
 
@@ -189,7 +191,8 @@ const CacheDesc composite_cache_desc = {
     .construct_func = ass_composite_construct,
     .destruct_func = composite_destruct,
     .key_size = sizeof(CompositeHashKey),
-    .value_size = sizeof(CompositeHashValue)
+    .value_size = sizeof(CompositeHashValue),
+    .initial_buckets = 128
 };
 
 
@@ -251,9 +254,12 @@ static void outline_destruct(void *key, void *value)
     OutlineHashKey *k = key;
     ass_outline_free(&v->outline[0]);
     ass_outline_free(&v->outline[1]);
-    for (int i = 0; i < OUTLINE_LOD_SLOTS; i++) {
-        ass_outline_free(&v->lod[i].outline[0]);
-        ass_outline_free(&v->lod[i].outline[1]);
+    if (v->lod) {
+        for (int i = 0; i < OUTLINE_LOD_SLOTS; i++) {
+            ass_outline_free(&v->lod[i].outline[0]);
+            ass_outline_free(&v->lod[i].outline[1]);
+        }
+        free(v->lod);
     }
     switch (k->type) {
     case OUTLINE_GLYPH:
@@ -279,7 +285,8 @@ const CacheDesc outline_cache_desc = {
     .construct_func = ass_outline_construct,
     .destruct_func = outline_destruct,
     .key_size = sizeof(OutlineHashKey),
-    .value_size = sizeof(OutlineHashValue)
+    .value_size = sizeof(OutlineHashValue),
+    .initial_buckets = 256
 };
 
 
@@ -310,7 +317,8 @@ const CacheDesc face_size_metrics_cache_desc = {
     .construct_func = ass_face_size_metrics_construct,
     .destruct_func = face_size_metrics_destruct,
     .key_size = sizeof(FaceSizeMetricsHashKey),
-    .value_size = sizeof(FT_Size_Metrics)
+    .value_size = sizeof(FT_Size_Metrics),
+    .initial_buckets = 32
 };
 
 
@@ -341,7 +349,8 @@ const CacheDesc glyph_metrics_cache_desc = {
     .construct_func = ass_glyph_metrics_construct,
     .destruct_func = glyph_metrics_destruct,
     .key_size = sizeof(GlyphMetricsHashKey),
-    .value_size = sizeof(FT_Glyph_Metrics)
+    .value_size = sizeof(FT_Glyph_Metrics),
+    .initial_buckets = 128
 };
 
 
@@ -378,7 +387,8 @@ const CacheDesc shape_cache_desc = {
     .construct_func = ass_shape_construct,
     .destruct_func = shape_destruct,
     .key_size = sizeof(ShapeHashKey),
-    .value_size = sizeof(ShapeHashValue)
+    .value_size = sizeof(ShapeHashValue),
+    .initial_buckets = 128
 };
 
 
@@ -417,7 +427,8 @@ const CacheDesc event_cache_desc = {
     .construct_func = ass_event_construct,
     .destruct_func = event_destruct,
     .key_size = sizeof(EventHashKey),
-    .value_size = sizeof(EventHashValue)
+    .value_size = sizeof(EventHashValue),
+    .initial_buckets = 64
 };
 
 
@@ -435,6 +446,8 @@ typedef struct cache_item {
 
 struct cache {
     unsigned buckets;
+    unsigned initial_buckets;
+    size_t n_items;
     CacheItem **map;
     CacheItem *queue_first, **queue_last;
 
@@ -447,6 +460,54 @@ struct cache {
     unsigned evicted_mask;
     size_t returned;
 };
+
+#define CACHE_MAX_BUCKETS 0x10000
+
+static inline unsigned cache_bucket(ass_hashcode ev_hash, unsigned buckets)
+{
+    ass_hashcode hash = ev_hash;
+    hash ^= hash >> 32;
+    hash ^= hash >> 16;
+    return (unsigned) hash & (buckets - 1);
+}
+
+static void cache_grow(Cache *cache)
+{
+    unsigned new_buckets = cache->buckets * 2;
+    if (new_buckets > CACHE_MAX_BUCKETS)
+        return;
+    CacheItem **new_map = calloc(new_buckets, sizeof(CacheItem *));
+    if (!new_map)
+        return;
+    for (unsigned i = 0; i < cache->buckets; i++) {
+        CacheItem *item = cache->map[i];
+        while (item) {
+            CacheItem *next = item->next;
+            unsigned bucket = cache_bucket(item->hash, new_buckets);
+            if (new_map[bucket])
+                new_map[bucket]->prev = &item->next;
+            item->prev = &new_map[bucket];
+            item->next = new_map[bucket];
+            new_map[bucket] = item;
+            item = next;
+        }
+    }
+    free(cache->map);
+    cache->map = new_map;
+    cache->buckets = new_buckets;
+}
+
+static void cache_maybe_shrink_empty(Cache *cache)
+{
+    if (cache->n_items || cache->buckets <= cache->initial_buckets)
+        return;
+    CacheItem **new_map = calloc(cache->initial_buckets, sizeof(CacheItem *));
+    if (!new_map)
+        return;
+    free(cache->map);
+    cache->map = new_map;
+    cache->buckets = cache->initial_buckets;
+}
 
 #define CACHE_ALIGN 8
 #define CACHE_ITEM_SIZE ((sizeof(CacheItem) + (CACHE_ALIGN - 1)) & ~(CACHE_ALIGN - 1))
@@ -468,7 +529,9 @@ Cache *ass_cache_create(const CacheDesc *desc)
     Cache *cache = calloc(1, sizeof(*cache));
     if (!cache)
         return NULL;
-    cache->buckets = 0x10000;
+    unsigned init = desc->initial_buckets ? desc->initial_buckets : 64;
+    cache->buckets = init;
+    cache->initial_buckets = init;
     cache->queue_last = &cache->queue_first;
     cache->desc = desc;
     cache->map = calloc(cache->buckets, sizeof(CacheItem *));
@@ -487,10 +550,7 @@ void *ass_cache_find(Cache *cache, void *key)
     size_t key_offs = CACHE_ITEM_SIZE + align_cache(desc->value_size);
     ass_hashcode raw_hash = desc->hash_func(key, ASS_HASH_INIT);
     ass_hashcode ev_hash = raw_hash ? raw_hash : 1;
-    ass_hashcode hash = raw_hash;
-    hash ^= hash >> 32;
-    hash ^= hash >> 16;
-    unsigned bucket = (unsigned) hash & (cache->buckets - 1);
+    unsigned bucket = cache_bucket(ev_hash, cache->buckets);
     CacheItem *item = cache->map[bucket];
     while (item) {
         if (item->hash == ev_hash && desc->compare_func(key, (char *) item + key_offs)) {
@@ -524,10 +584,7 @@ void *ass_cache_get(Cache *cache, void *key, void *priv)
     size_t key_offs = CACHE_ITEM_SIZE + align_cache(desc->value_size);
     ass_hashcode raw_hash = desc->hash_func(key, ASS_HASH_INIT);
     ass_hashcode ev_hash = raw_hash ? raw_hash : 1;
-    ass_hashcode hash = raw_hash;
-    hash ^= hash >> 32;
-    hash ^= hash >> 16;
-    unsigned bucket = (unsigned) hash & (cache->buckets - 1);
+    unsigned bucket = cache_bucket(ev_hash, cache->buckets);
     CacheItem *item = cache->map[bucket];
     while (item) {
         if (item->hash == ev_hash && desc->compare_func(key, (char *) item + key_offs)) {
@@ -575,6 +632,9 @@ void *ass_cache_get(Cache *cache, void *key, void *priv)
     item->prev = bucketptr;
     item->next = *bucketptr;
     *bucketptr = item;
+    cache->n_items++;
+    if (cache->n_items > cache->buckets && cache->buckets < CACHE_MAX_BUCKETS)
+        cache_grow(cache);
 
     *cache->queue_last = item;
     item->queue_prev = cache->queue_last;
@@ -618,6 +678,16 @@ bool ass_cache_watch_returns(Cache *cache, unsigned slots_log2)
     cache->evicted_mask = cache->evicted ? (1u << slots_log2) - 1 : 0;
     cache->returned = 0;
     return cache->evicted != NULL;
+}
+
+void ass_cache_stop_watch_returns(Cache *cache)
+{
+    if (!cache || !cache->evicted)
+        return;
+    free(cache->evicted);
+    cache->evicted = NULL;
+    cache->evicted_mask = 0;
+    cache->returned = 0;
 }
 
 size_t ass_cache_take_returned(Cache *cache)
@@ -665,6 +735,7 @@ void ass_cache_dec_ref(void *value)
             item->next->prev = item->prev;
         *item->prev = item->next;
 
+        cache->n_items--;
         cache->cache_size -= item->size + (item->size == 1 ? 0 : CACHE_ITEM_SIZE);
         if (cache->evicted)
             cache->evicted[item->hash & cache->evicted_mask] = item->hash;
@@ -687,6 +758,7 @@ static void evict_queue_first(Cache *cache, bool track_eviction)
         item->next->prev = item->prev;
     *item->prev = item->next;
 
+    cache->n_items--;
     cache->cache_size -= item->size + (item->size == 1 ? 0 : CACHE_ITEM_SIZE);
     if (track_eviction && cache->evicted)
         cache->evicted[item->hash & cache->evicted_mask] = item->hash;
@@ -705,6 +777,7 @@ void ass_cache_cut(Cache *cache, size_t max_size)
             cache->queue_first->queue_prev = &cache->queue_first;
         else
             cache->queue_last = &cache->queue_first;
+        cache_maybe_shrink_empty(cache);
     }
     cache->frame++;
 }
@@ -717,6 +790,7 @@ void ass_cache_cut_unused(Cache *cache, unsigned frames)
         cache->queue_first->queue_prev = &cache->queue_first;
     else
         cache->queue_last = &cache->queue_first;
+    cache_maybe_shrink_empty(cache);
     cache->frame++;
 }
 
@@ -746,13 +820,14 @@ void ass_cache_cut_stale(Cache *cache, size_t max_size, size_t warm_floor,
             cache->queue_first->queue_prev = &cache->queue_first;
         else
             cache->queue_last = &cache->queue_first;
+        cache_maybe_shrink_empty(cache);
     }
     cache->frame++;
 }
 
 void ass_cache_empty(Cache *cache)
 {
-    for (int i = 0; i < cache->buckets; i++) {
+    for (unsigned i = 0; i < cache->buckets; i++) {
         CacheItem *item = cache->map[i];
         while (item) {
             assert(item->size);
@@ -768,9 +843,11 @@ void ass_cache_empty(Cache *cache)
         cache->map[i] = NULL;
     }
 
+    cache->n_items = 0;
     cache->queue_first = NULL;
     cache->queue_last = &cache->queue_first;
     cache->cache_size = 0;
+    cache_maybe_shrink_empty(cache);
     if (cache->evicted)
         memset(cache->evicted, 0, (cache->evicted_mask + 1) * sizeof(*cache->evicted));
     cache->returned = 0;
