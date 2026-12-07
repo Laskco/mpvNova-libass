@@ -431,6 +431,9 @@ typedef struct render_priv {
     long long plateau_until;    // < 0 means re-probe once rel >= plateau_from
     long long transparent_from;
     long long transparent_until; // > transparent_from when 100% transparent on [from, until)
+    const char *untimed_text;
+    uint32_t untimed_look;
+    size_t untimed_text_len;
 } RenderPriv;
 
 typedef struct {

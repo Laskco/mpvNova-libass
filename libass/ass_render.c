@@ -1681,13 +1681,20 @@ static void calc_transform_matrix(RenderContext *state,
 {
     ASS_Renderer *render_priv = state->renderer;
 
-    double frx = ASS_PI / 180 * info->frx;
-    double fry = ASS_PI / 180 * info->fry;
-    double frz = ASS_PI / 180 * info->frz;
+    double sx, cx, sy, cy, sz, cz;
+    if (info->frx == 0.0 && info->fry == 0.0 && info->frz == 0.0) {
+        sx = -0.0; cx = 1.0;
+        sy =  0.0; cy = 1.0;
+        sz = -0.0; cz = 1.0;
+    } else {
+        double frx = ASS_PI / 180 * info->frx;
+        double fry = ASS_PI / 180 * info->fry;
+        double frz = ASS_PI / 180 * info->frz;
 
-    double sx = -sin(frx), cx = cos(frx);
-    double sy =  sin(fry), cy = cos(fry);
-    double sz = -sin(frz), cz = cos(frz);
+        sx = -sin(frx); cx = cos(frx);
+        sy =  sin(fry); cy = cos(fry);
+        sz = -sin(frz); cz = cos(frz);
+    }
 
     double fax = info->fax * info->scale_x / info->scale_y;
     double fay = info->fay * info->scale_y / info->scale_x;
@@ -3048,6 +3055,8 @@ static int quantize_blur(double radius, int32_t *shadow_mask)
 
 static double restore_blur(int qblur)
 {
+    if (!qblur)
+        return 0.0;
     const double scale = 64 * BLUR_PRECISION / POSITION_PRECISION;
     double sigma = expm1(BLUR_PRECISION * qblur) / scale;
     return sigma * sigma;
@@ -3109,14 +3118,18 @@ static void set_composite_viewport(RenderContext *state, CombinedBitmapInfo *inf
         info->filter.be < 0 || info->filter.be > 16 ||
         renderer->settings.frame_width <= 0 || renderer->settings.frame_height <= 0)
         return;
-    double r2x = restore_blur(info->filter.blur_x);
-    double r2y = restore_blur(info->filter.blur_y);
-    if (!isfinite(r2x) || !isfinite(r2y) || r2x > 65536 || r2y > 65536)
-        return;
     int px = 0, py = 0, ax = 1, ay = 1;
-    int blur_mode = renderer->experimental_edges;
-    ass_gaussian_blur_bounds(r2x, blur_mode, &px, &ax);
-    ass_gaussian_blur_bounds(r2y, blur_mode, &py, &ay);
+    if (info->filter.blur_x || info->filter.blur_y) {
+        double r2x = restore_blur(info->filter.blur_x);
+        double r2y = restore_blur(info->filter.blur_y);
+        if (!isfinite(r2x) || !isfinite(r2y) || r2x > 65536 || r2y > 65536)
+            return;
+        int blur_mode = renderer->experimental_edges;
+        if (info->filter.blur_x)
+            ass_gaussian_blur_bounds(r2x, blur_mode, &px, &ax);
+        if (info->filter.blur_y)
+            ass_gaussian_blur_bounds(r2y, blur_mode, &py, &ay);
+    }
     int64_t pad_x = px + info->filter.be + 4 + (llabs((int64_t)info->filter.shadow.x) + 63) / 64;
     int64_t pad_y = py + info->filter.be + 4 + (llabs((int64_t)info->filter.shadow.y) + 63) / 64;
     int64_t vis_x0 = 0;
@@ -3273,11 +3286,17 @@ static void render_and_combine_glyphs(RenderContext *state,
                 filter->be = info->be;
 
                 int32_t shadow_mask_x, shadow_mask_y;
-                double blur_radius_scale = 2 / sqrt(log(256));
-                double blur_scale_x = state->blur_scale_x * blur_radius_scale;
-                double blur_scale_y = state->blur_scale_y * blur_radius_scale;
-                filter->blur_x = quantize_blur(info->blur * blur_scale_x, &shadow_mask_x);
-                filter->blur_y = quantize_blur(info->blur * blur_scale_y, &shadow_mask_y);
+                if (info->blur == 0.0) {
+                    filter->blur_x = 0;
+                    filter->blur_y = 0;
+                    shadow_mask_x = shadow_mask_y = (int32_t) POSITION_PRECISION - 1;
+                } else {
+                    double blur_radius_scale = 2 / sqrt(log(256));
+                    double blur_scale_x = state->blur_scale_x * blur_radius_scale;
+                    double blur_scale_y = state->blur_scale_y * blur_radius_scale;
+                    filter->blur_x = quantize_blur(info->blur * blur_scale_x, &shadow_mask_x);
+                    filter->blur_y = quantize_blur(info->blur * blur_scale_y, &shadow_mask_y);
+                }
                 if (flags & FILTER_NONZERO_SHADOW) {
                     int32_t x = double_to_d6(info->shadow_x * state->border_scale_x);
                     int32_t y = double_to_d6(info->shadow_y * state->border_scale_y);
@@ -4214,6 +4233,10 @@ ass_render_event(RenderContext *state, ASS_Event *event,
         text_len = strlen(event->Text);
         key_from = known->plateau_from;
         key_until = known->plateau_until;
+    } else if (known && known->untimed_text == event->Text &&
+               known->untimed_look == render_priv->look_generation &&
+               (!event->Effect || !event->Effect[0])) {
+        text_len = known->untimed_text_len;
     } else if (event_has_timed_hint(event, &text_len)) {
         bool ok = render_event(state, event, event_images);
         if (state->timed)
@@ -4252,6 +4275,18 @@ ass_render_event(RenderContext *state, ASS_Event *event,
             if (state->timed)
                 update_timed_plateau_hint(render_priv, event, state);
             return ok;
+        }
+    } else if (c.rendered && (!event->Effect || !event->Effect[0]) &&
+               (known || text_len >= 64)) {
+        if (!known) {
+            known = event->render_priv = calloc(1, sizeof(ASS_RenderPriv));
+            if (known)
+                known->render_id = render_priv->render_id;
+        }
+        if (known) {
+            known->untimed_text = event->Text;
+            known->untimed_look = render_priv->look_generation;
+            known->untimed_text_len = text_len;
         }
     }
     if (!v->rendered)
@@ -5611,6 +5646,9 @@ static ASS_RenderPriv *get_render_priv(ASS_Renderer *render_priv,
         long long plateau_until = event->render_priv->plateau_until;
         long long transparent_from = event->render_priv->transparent_from;
         long long transparent_until = event->render_priv->transparent_until;
+        const char *untimed_text = event->render_priv->untimed_text;
+        uint32_t untimed_look = event->render_priv->untimed_look;
+        size_t untimed_text_len = event->render_priv->untimed_text_len;
         memset(event->render_priv, 0, sizeof(ASS_RenderPriv));
         event->render_priv->render_id = render_priv->render_id;
         event->render_priv->timed_text = timed_text;
@@ -5619,6 +5657,9 @@ static ASS_RenderPriv *get_render_priv(ASS_Renderer *render_priv,
         event->render_priv->plateau_until = plateau_until;
         event->render_priv->transparent_from = transparent_from;
         event->render_priv->transparent_until = transparent_until;
+        event->render_priv->untimed_text = untimed_text;
+        event->render_priv->untimed_look = untimed_look;
+        event->render_priv->untimed_text_len = untimed_text_len;
     }
 
     return event->render_priv;
@@ -5945,9 +5986,18 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
     }
 #endif
 
-    // sort by layer
-    if (cnt > 0)
-        qsort(priv->eimg, cnt, sizeof(EventImages), cmp_event_layer);
+    // sort by layer (skip qsort if already ordered)
+    if (cnt > 1) {
+        bool sorted = true;
+        for (int i = 1; i < cnt; i++) {
+            if (cmp_event_layer(priv->eimg + i - 1, priv->eimg + i) > 0) {
+                sorted = false;
+                break;
+            }
+        }
+        if (!sorted)
+            qsort(priv->eimg, cnt, sizeof(EventImages), cmp_event_layer);
+    }
 
     // call fix_collisions for each group of events with the same layer
     EventImages *last = priv->eimg;

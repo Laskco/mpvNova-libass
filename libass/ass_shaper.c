@@ -105,6 +105,7 @@ struct ass_shaper {
 #endif
 
     char whole_text_layout;
+    bool all_ltr;
 };
 
 struct ass_shaper_metrics_data {
@@ -986,9 +987,16 @@ void ass_shaper_determine_script(ASS_Shaper *shaper, GlyphInfo *glyphs,
     for (i = 0; i < len; i++) {
         GlyphInfo *info = glyphs + i;
         uint32_t sym = info->symbol;
-        if ((sym >= 'A' && sym <= 'Z') || (sym >= 'a' && sym <= 'z')) {
-            info->script = HB_SCRIPT_LATIN;
-            last_script = HB_SCRIPT_LATIN;
+        if (sym < 0x80) {
+            if ((sym >= 'A' && sym <= 'Z') || (sym >= 'a' && sym <= 'z')) {
+                info->script = HB_SCRIPT_LATIN;
+                last_script = HB_SCRIPT_LATIN;
+            } else if (last_script != HB_SCRIPT_UNKNOWN) {
+                info->script = last_script;
+            } else {
+                info->script = HB_SCRIPT_COMMON;
+                backwards_scan = 1;
+            }
             continue;
         }
         info->script = hb_unicode_script(ufuncs, sym);
@@ -1240,6 +1248,7 @@ bool ass_shaper_shape(ASS_Shaper *shaper, TextInfo *text_info)
     shaper->event_text = text_info->event_text;
 
     if (text_info->length == 1) {
+        shaper->all_ltr = true;
         if (glyphs[0].drawing_text.str) {
             glyphs[0].skip = false;
             return true;
@@ -1276,6 +1285,7 @@ bool ass_shaper_shape(ASS_Shaper *shaper, TextInfo *text_info)
     // Get bidi embedding levels
     last_break = 0;
     pdir = shaper->pbase_dir;
+    bool all_ltr = true;
     for (i = 0; i < text_info->length; i++) {
         // Embedding levels must be calculated one bidi "paragraph" at a time
         if (i == text_info->length - 1 ||
@@ -1289,6 +1299,7 @@ bool ass_shaper_shape(ASS_Shaper *shaper, TextInfo *text_info)
                        par_len * sizeof(*shaper->emblevels));
                 ret = 1;
             } else {
+                all_ltr = false;
 #ifdef USE_FRIBIDI_EX_API
                 FriBidiBracketType *btypes = NULL;
                 if (shaper->bidi_brackets) {
@@ -1311,6 +1322,7 @@ bool ass_shaper_shape(ASS_Shaper *shaper, TextInfo *text_info)
                 *pdir++ = dir;
         }
     }
+    shaper->all_ltr = all_ltr;
 
     switch (shaper->shaping_level) {
     case ASS_SHAPING_SIMPLE:
@@ -1408,6 +1420,9 @@ FriBidiStrIndex *ass_shaper_reorder(ASS_Shaper *shaper, TextInfo *text_info)
     // Initialize reorder map
     for (i = 0; i < text_info->length; i++)
         shaper->cmap[i] = i;
+
+    if (shaper->all_ltr)
+        return shaper->cmap;
 
     // Create reorder map line-by-line or run-by-run
     int last_break = 0;
