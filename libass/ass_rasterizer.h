@@ -84,7 +84,7 @@ bool ass_outline_simplify(ASS_Outline *dst, const ASS_Outline *src,
 bool ass_rasterizer_fill(const BitmapEngine *engine, RasterizerData *rst,
                          uint8_t *buf, int x0, int y0,
                          int width, int height, ptrdiff_t stride,
-                         const ASS_Rect *clip);
+                         const ASS_Rect *clip, bool prezeroed);
 
 
 #endif /* LIBASS_RASTERIZER_H */

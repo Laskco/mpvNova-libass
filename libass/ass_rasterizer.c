@@ -1600,18 +1600,31 @@ static void polyline_split_vert(const struct segment *src, const size_t n_src[2]
 
 static inline void rasterizer_fill_solid(const BitmapEngine *engine,
                                          uint8_t *buf, int width, int height, ptrdiff_t stride,
-                                         int set)
+                                         int set, bool prezeroed)
 {
     assert(!(width  & ((1 << engine->tile_order) - 1)));
     assert(!(height & ((1 << engine->tile_order) - 1)));
 
+    if (!set && prezeroed)
+        return;
+
+    int val = set ? 255 : 0;
+    if ((ptrdiff_t) width == stride) {
+        memset(buf, val, (size_t) height * (size_t) stride);
+        return;
+    }
     ptrdiff_t step = 1 << engine->tile_order;
-    ptrdiff_t tile_stride = stride * (1 << engine->tile_order);
-    width  >>= engine->tile_order;
+    if (width > step) {
+        for (int y = 0; y < height; y++) {
+            memset(buf, val, (size_t) width);
+            buf += stride;
+        }
+        return;
+    }
+    ptrdiff_t tile_stride = stride * step;
     height >>= engine->tile_order;
     for (int y = 0; y < height; y++) {
-        for (int x = 0; x < width; x++)
-            engine->fill_solid(buf + x * step, stride, set);
+        engine->fill_solid(buf, stride, set);
         buf += tile_stride;
     }
 }
@@ -1619,7 +1632,7 @@ static inline void rasterizer_fill_solid(const BitmapEngine *engine,
 static inline void rasterizer_fill_halfplane(const BitmapEngine *engine,
                                              uint8_t *buf, int width, int height, ptrdiff_t stride,
                                              int32_t a, int32_t b, int64_t c, int32_t scale,
-                                             bool single_tile_guaranteed)
+                                             bool single_tile_guaranteed, bool prezeroed)
 {
     assert(!(width  & ((1 << engine->tile_order) - 1)));
     assert(!(height & ((1 << engine->tile_order) - 1)));
@@ -1634,21 +1647,54 @@ static inline void rasterizer_fill_halfplane(const BitmapEngine *engine,
     int64_t size = (int64_t) (abs_a + abs_b) << (engine->tile_order + 5);
     int64_t offs = ((int64_t) a + b) * (1 << (engine->tile_order + 5));
 
+    int shift = engine->tile_order + 6;
+    int64_t a_step = (int64_t) a * (INT64_C(1) << shift);
+    int64_t b_step = (int64_t) b * (INT64_C(1) << shift);
     ptrdiff_t step = 1 << engine->tile_order;
-    ptrdiff_t tile_stride = stride * (1 << engine->tile_order);
-    width  >>= engine->tile_order;
-    height >>= engine->tile_order;
-    for (int y = 0; y < height; y++) {
-        for (int x = 0; x < width; x++) {
-            int64_t cc = c - (a * (int64_t) x + b * (int64_t) y) * (1 << (engine->tile_order + 6));
+    ptrdiff_t tile_stride = stride * step;
+    int tx_count = width >> engine->tile_order;
+    int ty_count = height >> engine->tile_order;
+    int64_t cc_row = c;
+    for (int y = 0; y < ty_count; y++) {
+        int64_t cc = cc_row;
+        int x = 0;
+        while (x < tx_count) {
             int64_t offs_c = offs - cc;
             int64_t abs_c = offs_c < 0 ? -offs_c : offs_c;
-            if (abs_c < size)
+            if (abs_c < size) {
                 engine->fill_halfplane(buf + x * step, stride, a, b, cc, scale);
-            else
-                engine->fill_solid(buf + x * step, stride,
-                                   ((uint32_t) (offs_c >> 32) ^ scale) & 0x80000000);
+                cc -= a_step;
+                x++;
+            } else {
+                int set = (((uint32_t) (offs_c >> 32) ^ (uint32_t) scale) & 0x80000000u) != 0;
+                int x_start = x;
+                do {
+                    cc -= a_step;
+                    x++;
+                    if (x >= tx_count)
+                        break;
+                    int64_t oc = offs - cc;
+                    int64_t ac = oc < 0 ? -oc : oc;
+                    if (ac < size)
+                        break;
+                    int s2 = (((uint32_t) (oc >> 32) ^ (uint32_t) scale) & 0x80000000u) != 0;
+                    if (s2 != set)
+                        break;
+                } while (1);
+                if (!set && prezeroed)
+                    continue;
+                int run_px = (x - x_start) << engine->tile_order;
+                uint8_t *dst = buf + x_start * step;
+                if (run_px == step) {
+                    engine->fill_solid(dst, stride, set);
+                } else {
+                    int val = set ? 255 : 0;
+                    for (int row = 0; row < step; row++)
+                        memset(dst + row * stride, val, (size_t) run_px);
+                }
+            }
         }
+        cc_row -= b_step;
         buf += tile_stride;
     }
 }
@@ -1693,7 +1739,7 @@ static inline int get_fill_flags(struct segment *line, size_t n_lines, int windi
 static bool rasterizer_fill_level(const BitmapEngine *engine, RasterizerData *rst,
                                   uint8_t *buf, int width, int height, ptrdiff_t stride,
                                   int index, const size_t n_lines[2], const int winding[2],
-                                  const ASS_Rect *clip, int x0, int y0)
+                                  const ASS_Rect *clip, int x0, int y0, bool prezeroed)
 {
     assert(width > 0 && height > 0);
     assert((unsigned) index < 2u && n_lines[0] + n_lines[1] <= rst->size[index]);
@@ -1717,9 +1763,11 @@ static bool rasterizer_fill_level(const BitmapEngine *engine, RasterizerData *rs
             int cx1 = FFMIN(x0 + width, clip->x_max);
             int cy1 = FFMIN(y0 + height, clip->y_max);
             uint8_t *dst = buf + (ptrdiff_t) (cy0 - clip->y_min) * stride + (cx0 - clip->x_min);
-            rasterizer_fill_solid(engine, dst, cx1 - cx0, cy1 - cy0, stride, flags & FLAG_SOLID);
+            rasterizer_fill_solid(engine, dst, cx1 - cx0, cy1 - cy0, stride,
+                                  flags & FLAG_SOLID, prezeroed);
         } else {
-            rasterizer_fill_solid(engine, buf, width, height, stride, flags & FLAG_SOLID);
+            rasterizer_fill_solid(engine, buf, width, height, stride,
+                                  flags & FLAG_SOLID, prezeroed);
         }
         rst->size[index] = offs;
         return true;
@@ -1739,12 +1787,12 @@ static bool rasterizer_fill_level(const BitmapEngine *engine, RasterizerData *rs
                                       line->a, line->b, cc,
                                       flags & FLAG_REVERSE ? -line->scale : line->scale,
                                       width == 1 << engine->tile_order &&
-                                      height == 1 << engine->tile_order);
+                                      height == 1 << engine->tile_order, prezeroed);
         } else {
             rasterizer_fill_halfplane(engine, buf, width, height, stride,
                                       line->a, line->b, line->c,
                                       flags & FLAG_REVERSE ? -line->scale : line->scale,
-                                      true);
+                                      true, prezeroed);
         }
         rst->size[index] = offs;
         return true;
@@ -1826,11 +1874,11 @@ static bool rasterizer_fill_level(const BitmapEngine *engine, RasterizerData *rs
     rst->size[index ^ 1] = offs1 + (keep1 ? n_next1[0] + n_next1[1] : 0);
 
     if (keep0 && !rasterizer_fill_level(engine, rst, buf, width, height, stride,
-                               index ^ 0, n_next0, winding, clip, x0, y0))
+                               index ^ 0, n_next0, winding, clip, x0, y0, prezeroed))
         return false;
     assert(rst->size[index ^ 0] == offs);
     if (keep1 && !rasterizer_fill_level(engine, rst, buf1, width1, height1, stride,
-                               index ^ 1, n_next1, winding1, clip, x1, y1))
+                               index ^ 1, n_next1, winding1, clip, x1, y1, prezeroed))
         return false;
     assert(rst->size[index ^ 1] == offs1);
     return true;
@@ -1839,7 +1887,7 @@ static bool rasterizer_fill_level(const BitmapEngine *engine, RasterizerData *rs
 bool ass_rasterizer_fill(const BitmapEngine *engine, RasterizerData *rst,
                          uint8_t *buf, int x0, int y0,
                          int width, int height, ptrdiff_t stride,
-                         const ASS_Rect *clip)
+                         const ASS_Rect *clip, bool prezeroed)
 {
     assert(width > 0 && height > 0);
     assert(!(width  & ((1 << engine->tile_order) - 1)));
@@ -1909,5 +1957,5 @@ bool ass_rasterizer_fill(const BitmapEngine *engine, RasterizerData *rst,
     rst->size[1] = 0;
     return rasterizer_fill_level(engine, rst,
                                  buf, width, height, stride,
-                                 0, n_lines, winding, clip, 0, 0);
+                                 0, n_lines, winding, clip, 0, 0, prezeroed);
 }

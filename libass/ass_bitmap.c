@@ -222,14 +222,15 @@ bool ass_outline_to_bitmap(RenderContext *state, Bitmap *bm,
     // the cropped window directly into the final bitmap buffer.
     int32_t out_w = crop ? window.x_max - window.x_min : tile_w;
     int32_t out_h = crop ? window.y_max - window.y_min : tile_h;
-    if (!ass_alloc_bitmap(&render_priv->engine, bm, out_w, out_h, false))
+    bool prezeroed = (int64_t) out_w * out_h >= 64 * 1024;
+    if (!ass_alloc_bitmap(&render_priv->engine, bm, out_w, out_h, prezeroed))
         return false;
     bm->left = x_min + (crop ? window.x_min : 0);
     bm->top  = y_min + (crop ? window.y_min : 0);
 
     if (!ass_rasterizer_fill(&render_priv->engine, rst, bm->buffer,
                              x_min, y_min, full_w, tile_h, bm->stride,
-                             crop ? &window : NULL)) {
+                             crop ? &window : NULL, prezeroed)) {
         ass_msg(render_priv->library, MSGL_WARN, "Failed to rasterize glyph!\n");
         ass_free_bitmap(bm);
         return false;
