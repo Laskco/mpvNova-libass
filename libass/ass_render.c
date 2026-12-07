@@ -3119,10 +3119,11 @@ static void set_composite_viewport(RenderContext *state, CombinedBitmapInfo *inf
         info->filter.be < 0 || info->filter.be > 16 ||
         renderer->settings.frame_width <= 0 || renderer->settings.frame_height <= 0)
         return;
+    double r2x = 0.0, r2y = 0.0;
     int px = 0, py = 0, ax = 1, ay = 1;
     if (info->filter.blur_x || info->filter.blur_y) {
-        double r2x = restore_blur(info->filter.blur_x);
-        double r2y = restore_blur(info->filter.blur_y);
+        r2x = restore_blur(info->filter.blur_x);
+        r2y = restore_blur(info->filter.blur_y);
         if (!isfinite(r2x) || !isfinite(r2y) || r2x > 65536 || r2y > 65536)
             return;
         int blur_mode = renderer->experimental_edges;
