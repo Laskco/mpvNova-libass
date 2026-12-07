@@ -1991,8 +1991,13 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
     }
 #endif
 
-    int pos_shift = (render_priv->experimental_edges && info->drawing_text.str) ?
-        (render_priv->experimental_edges >= 2 ? SUBPIXEL_ORDER : SUBPIXEL_ORDER - 1) : 0;
+    int pos_shift = 0;
+    if (render_priv->experimental_edges) {
+        double r2 = (filter->blur_x || filter->blur_y) ?
+            FFMAX(restore_blur(filter->blur_x), restore_blur(filter->blur_y)) : 0.0;
+        if (info->drawing_text.str || r2 >= 1.25)
+            pos_shift = render_priv->experimental_edges >= 2 ? SUBPIXEL_ORDER : SUBPIXEL_ORDER - 1;
+    }
     BitmapHashKey key = {0};
     key.outline = info->outline;
     if (!quantize_transform(m, pos, offset, first, pos_shift, &key))
