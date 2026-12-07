@@ -972,7 +972,7 @@ bool ass_gaussian_blur(ASS_Renderer *renderer, Bitmap *bm, const Bitmap *src,
     size_t scratch_limit = (renderer->experimental_edges ? 24 : 16) * 1024 * 1024;
 #ifdef ASS_EVENT_THREADS
     if (renderer->is_event_worker)
-        scratch_limit = 8 * 1024 * 1024;
+        scratch_limit = 16 * 1024 * 1024;
 #endif
     bool borrowed = bytes <= scratch_limit;
     if (borrowed && bytes > renderer->blur_scratch_size) {

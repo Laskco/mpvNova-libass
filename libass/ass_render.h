@@ -47,9 +47,9 @@
 #define COMPOSITE_CACHE_MAX_SIZE (BITMAP_CACHE_MAX_SIZE / COMPOSITE_CACHE_RATIO)
 #define SHAPE_CACHE_MAX_SIZE (2 * MEGABYTE)
 #define DEFAULT_CACHE_FRAME_AREA (1920 * 1080)
-#define DEFAULT_CACHE_MIN_SIZE (128 * MEGABYTE)
+#define DEFAULT_CACHE_MIN_SIZE (64 * MEGABYTE)
 #define CACHE_RETURN_DECAY 8    // returned bytes fade by 1/this a frame
-#define CACHE_RETURN_LIMIT 24   // the default grows once they pass 1/this of it
+#define CACHE_RETURN_LIMIT 8    // the default grows once they pass 1/this of it
 #define EVENT_CACHE_FRAMES 2    // a rendered event goes once this many frames in a row don't show it
 #define EVENT_CACHE_MIN_MS 50   // a shorter event is one frame of frame-by-frame typesetting
 #define STALE_CACHE_FRAMES 144  // evict unused bitmap/composite/outline entries after ~6s at 24fps
