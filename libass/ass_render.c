@@ -3040,7 +3040,7 @@ static bool composite_clip_moving(ASS_Renderer *r, const CombinedBitmapInfo *inf
         m->moving = false;
         return false;
     }
-    if (!m->moving &&
+    if (!m->moving && m->last_time != r->time &&
         (m->x0 != x0 || m->y0 != y0 || m->x1 != x1 || m->y1 != y1))
         m->moving = true;
     m->last_time = r->time;
@@ -3072,7 +3072,10 @@ static void set_composite_viewport(RenderContext *state, CombinedBitmapInfo *inf
     int64_t vis_y0 = 0;
     int64_t vis_x1 = renderer->settings.frame_width;
     int64_t vis_y1 = renderer->settings.frame_height;
+    bool has_rect_clip = false;
     if (!state->clip_mode) {
+        has_rect_clip = state->clip_x0 > vis_x0 || state->clip_y0 > vis_y0 ||
+            state->clip_x1 < vis_x1 || state->clip_y1 < vis_y1;
         vis_x0 = FFMAX(vis_x0, (int64_t) state->clip_x0);
         vis_y0 = FFMAX(vis_y0, (int64_t) state->clip_y0);
         vis_x1 = FFMIN(vis_x1, (int64_t) state->clip_x1);
@@ -3133,8 +3136,16 @@ static void set_composite_viewport(RenderContext *state, CombinedBitmapInfo *inf
     bool clipped_worthwhile = has_blur &&
         ((visible == 0 && area >= 4096) ||
          (has_vector_clip && area >= 16 * 1024 &&
-          visible <= area / 2 && area - visible >= 12 * 1024)) &&
-        !composite_clip_moving(renderer, info, x0, y0, x1, y1);
+          visible <= area / 2 && area - visible >= 12 * 1024));
+    bool giant_clip_guard = giant_worthwhile &&
+        (has_vector_clip || has_rect_clip) &&
+        area <= 8.0 * 1024 * 1024;
+    if ((clipped_worthwhile || giant_clip_guard) &&
+        composite_clip_moving(renderer, info, x0, y0, x1, y1)) {
+        clipped_worthwhile = false;
+        if (giant_clip_guard)
+            giant_worthwhile = false;
+    }
     if (giant_worthwhile || clipped_worthwhile) {
         key->viewport = (ASS_Rect){x0, y0, x1, y1};
         key->viewport_align = viewport_align;

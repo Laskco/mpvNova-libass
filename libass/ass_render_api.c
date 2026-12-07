@@ -33,6 +33,7 @@ static void ass_reconfigure(ASS_Renderer *priv)
     priv->render_id++;
     priv->reconfigure_id++;
     memset(priv->clip_memo, 0, sizeof(priv->clip_memo));
+    memset(priv->composite_clip_memo, 0, sizeof(priv->composite_clip_memo));
     ass_cache_empty(priv->cache.event_cache);
     ass_cache_empty(priv->cache.composite_cache);
     ass_cache_empty(priv->cache.bitmap_cache);
