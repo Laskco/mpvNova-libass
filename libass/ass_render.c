@@ -716,7 +716,7 @@ static bool quantize_transform(double m[3][3], ASS_Vector *pos,
         qm[2][j] = ass_lrint(val);
     }
 
-    if (pos_shift) {
+    if (pos_shift && first) {
         int32_t step = 1 << pos_shift;
         qr[0] = (qr[0] + (step >> 1)) & ~(step - 1);
         qr[1] = (qr[1] + (step >> 1)) & ~(step - 1);
@@ -827,7 +827,7 @@ static Bitmap *get_vector_clip(RenderContext *state, ASS_Vector *pos,
     key.outline = get_clip_drawing_outline(state);
     if (!key.outline || !key.outline->valid ||
             !quantize_transform(m, pos, NULL, true,
-                                render_priv->experimental_edges >= 2 ? SUBPIXEL_ORDER : 0, &key))
+                                render_priv->experimental_edges >= 2 ? 1 : 0, &key))
         return NULL;
 
     if (target_box) {
@@ -1894,8 +1894,9 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
     if (info->effect_type == EF_KARAOKE_KF)
         ass_outline_update_min_transformed_x(&info->outline->outline[0], m, leftmost_x);
 
-    int pos_shift = render_priv->experimental_edges >= 2 ? SUBPIXEL_ORDER :
-                    (render_priv->experimental_edges ? SUBPIXEL_ORDER - 1 : 0);
+    int pos_shift = 0;
+    if (render_priv->experimental_edges && !info->drawing_text.str)
+        pos_shift = render_priv->experimental_edges >= 2 ? SUBPIXEL_ORDER - 1 : 1;
     BitmapHashKey key = {0};
     key.outline = info->outline;
     if (!quantize_transform(m, pos, offset, first, pos_shift, &key))
