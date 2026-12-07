@@ -273,6 +273,9 @@ struct render_context {
     double shadow_y;
     double pbo;                 // drawing baseline offset
     ASS_StringView clip_drawing_text;
+    OutlineHashValue *clip_drawing_outline;
+    ASS_StringView clip_drawing_outline_text;
+    bool clip_drawing_outline_checked;
 
     // used to store RenderContext.style when doing selective style overrides
     ASS_Style override_style_temp_storage;

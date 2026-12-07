@@ -485,13 +485,15 @@ void *ass_cache_find(Cache *cache, void *key)
 {
     const CacheDesc *desc = cache->desc;
     size_t key_offs = CACHE_ITEM_SIZE + align_cache(desc->value_size);
-    ass_hashcode hash = desc->hash_func(key, ASS_HASH_INIT);
+    ass_hashcode raw_hash = desc->hash_func(key, ASS_HASH_INIT);
+    ass_hashcode ev_hash = raw_hash ? raw_hash : 1;
+    ass_hashcode hash = raw_hash;
     hash ^= hash >> 32;
     hash ^= hash >> 16;
     unsigned bucket = (unsigned) hash & (cache->buckets - 1);
     CacheItem *item = cache->map[bucket];
     while (item) {
-        if (desc->compare_func(key, (char *) item + key_offs)) {
+        if (item->hash == ev_hash && desc->compare_func(key, (char *) item + key_offs)) {
             assert(item->size);
             item->frame = cache->frame;
             if (!item->queue_prev || item->queue_next) {
@@ -521,13 +523,14 @@ void *ass_cache_get(Cache *cache, void *key, void *priv)
     const CacheDesc *desc = cache->desc;
     size_t key_offs = CACHE_ITEM_SIZE + align_cache(desc->value_size);
     ass_hashcode raw_hash = desc->hash_func(key, ASS_HASH_INIT);
+    ass_hashcode ev_hash = raw_hash ? raw_hash : 1;
     ass_hashcode hash = raw_hash;
     hash ^= hash >> 32;
     hash ^= hash >> 16;
     unsigned bucket = (unsigned) hash & (cache->buckets - 1);
     CacheItem *item = cache->map[bucket];
     while (item) {
-        if (desc->compare_func(key, (char *) item + key_offs)) {
+        if (item->hash == ev_hash && desc->compare_func(key, (char *) item + key_offs)) {
             assert(item->size);
             item->frame = cache->frame;
             if (!item->queue_prev || item->queue_next) {
@@ -555,7 +558,6 @@ void *ass_cache_get(Cache *cache, void *key, void *priv)
     }
     item->cache = cache;
     item->desc = desc;
-    ass_hashcode ev_hash = raw_hash ? raw_hash : 1;
     item->hash = ev_hash;
     item->frame = cache->frame;
     void *new_key = (char *) item + key_offs;

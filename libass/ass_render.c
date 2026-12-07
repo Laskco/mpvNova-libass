@@ -786,6 +786,25 @@ static inline size_t bitmap_size(const Bitmap *bm)
  * applicable. The blended bitmaps are added to a free list which is freed
  * at the start of a new frame.
  */
+static OutlineHashValue *get_clip_drawing_outline(RenderContext *state)
+{
+    if (!state->clip_drawing_text.str)
+        return NULL;
+    if (state->clip_drawing_outline_checked &&
+        state->clip_drawing_outline_text.str == state->clip_drawing_text.str &&
+        state->clip_drawing_outline_text.len == state->clip_drawing_text.len)
+        return state->clip_drawing_outline;
+
+    OutlineHashKey ol_key;
+    ol_key.type = OUTLINE_DRAWING;
+    ol_key.u.drawing.text = state->clip_drawing_text;
+    state->clip_drawing_outline =
+        ass_cache_get(state->renderer->cache.outline_cache, &ol_key, state->renderer);
+    state->clip_drawing_outline_text = state->clip_drawing_text;
+    state->clip_drawing_outline_checked = true;
+    return state->clip_drawing_outline;
+}
+
 static Bitmap *get_vector_clip(RenderContext *state, ASS_Vector *pos,
                                const ASS_Rect *target_box)
 {
@@ -793,10 +812,6 @@ static Bitmap *get_vector_clip(RenderContext *state, ASS_Vector *pos,
         return NULL;
 
     ASS_Renderer *render_priv = state->renderer;
-
-    OutlineHashKey ol_key;
-    ol_key.type = OUTLINE_DRAWING;
-    ol_key.u.drawing.text = state->clip_drawing_text;
 
     double m[3][3] = {{0}};
     int32_t scale_base = lshiftwrapi(1, state->clip_drawing_scale - 1);
@@ -809,11 +824,29 @@ static Bitmap *get_vector_clip(RenderContext *state, ASS_Vector *pos,
     m[1][2] = int_to_d6(render_priv->settings.top_margin);
 
     BitmapHashKey key = {0};
-    key.outline = ass_cache_get(render_priv->cache.outline_cache, &ol_key, render_priv);
+    key.outline = get_clip_drawing_outline(state);
     if (!key.outline || !key.outline->valid ||
             !quantize_transform(m, pos, NULL, true,
                                 render_priv->experimental_edges >= 2 ? SUBPIXEL_ORDER : 0, &key))
         return NULL;
+
+    if (target_box) {
+        static Bitmap empty_clip = {0};
+        if (!key.outline->outline[0].n_points)
+            return &empty_clip;
+        double sx = m[0][0] / 64.0;
+        double sy = m[1][1] / 64.0;
+        if (sx > 0 && sy > 0 && isfinite(sx) && isfinite(sy)) {
+            double x0 = key.outline->cbox.x_min * sx + render_priv->settings.left_margin;
+            double y0 = key.outline->cbox.y_min * sy + render_priv->settings.top_margin;
+            double x1 = key.outline->cbox.x_max * sx + render_priv->settings.left_margin;
+            double y1 = key.outline->cbox.y_max * sy + render_priv->settings.top_margin;
+            if (isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1) &&
+                (x1 + 4.0 < target_box->x_min || x0 - 4.0 > target_box->x_max ||
+                 y1 + 4.0 < target_box->y_min || y0 - 4.0 > target_box->y_max))
+                return &empty_clip;
+        }
+    }
 
     // Bound vector-clip rasterization to the screen (and quantized target
     // image box when provided). Pixels outside this box are never read.
@@ -975,6 +1008,9 @@ static ASS_Image *clip_sparse_strips(const BitmapEngine *engine, ASS_Image *cur,
 
 static void blend_vector_clip(RenderContext *state, ASS_Image *head)
 {
+    if (!state->clip_drawing_text.str)
+        return;
+
     ASS_Rect head_box;
     rectangle_reset(&head_box);
     for (ASS_Image *cur = head; cur; cur = cur->next) {
@@ -1438,6 +1474,10 @@ init_render_context(RenderContext *state, ASS_Event *event)
     state->clip_x1 = render_priv->track->PlayResX;
     state->clip_y1 = render_priv->track->PlayResY;
     state->clip_mode = 0;
+    state->clip_drawing_outline = NULL;
+    state->clip_drawing_outline_text.str = NULL;
+    state->clip_drawing_outline_text.len = 0;
+    state->clip_drawing_outline_checked = false;
     state->detect_collisions = 1;
     state->fade = 0;
     state->drawing_scale = 0;
@@ -1468,6 +1508,10 @@ static void free_render_context(RenderContext *state)
     state->family.len = 0;
     state->clip_drawing_text.str = NULL;
     state->clip_drawing_text.len = 0;
+    state->clip_drawing_outline = NULL;
+    state->clip_drawing_outline_text.str = NULL;
+    state->clip_drawing_outline_text.len = 0;
+    state->clip_drawing_outline_checked = false;
     state->text_info.length = 0;
 }
 
@@ -1703,11 +1747,7 @@ static bool get_vector_clip_bounds(RenderContext *state,
 {
     if (!state->clip_drawing_text.str || state->clip_drawing_mode)
         return false;
-    OutlineHashKey ol_key;
-    ol_key.type = OUTLINE_DRAWING;
-    ol_key.u.drawing.text = state->clip_drawing_text;
-    OutlineHashValue *ol = ass_cache_get(state->renderer->cache.outline_cache,
-                                         &ol_key, state->renderer);
+    OutlineHashValue *ol = get_clip_drawing_outline(state);
     if (!ol || !ol->valid)
         return false;
     int32_t scale_base = lshiftwrapi(1, state->clip_drawing_scale - 1);
@@ -3404,14 +3444,35 @@ int ass_be_padding(int be)
 
 
 static bool alloc_composite_scratch(ASS_Renderer *render_priv, Bitmap *bm,
-                                    ASS_Rect rect, int border)
+                                    ASS_Rect rect, int border,
+                                    const CompositeHashKey *key)
 {
     int64_t left = (int64_t) rect.x_min - border;
     int64_t top = (int64_t) rect.y_min - border;
     int64_t width = (int64_t) rect.x_max - rect.x_min + 2 * border;
     int64_t height = (int64_t) rect.y_max - rect.y_min + 2 * border;
     if (width <= 0 || height <= 0 || width > INT_MAX || height > INT_MAX ||
-        left < INT_MIN || top < INT_MIN || left > INT_MAX || top > INT_MAX)
+        left < INT_MIN || top < INT_MIN)
+        return false;
+    if (key->viewport_align) {
+        // Keep the full bitmap's blur/dither origin and required filter halo.
+        int64_t mask = -(int64_t) key->viewport_align;
+        int64_t x0 = FFMINMAX(((int64_t) key->viewport.x_min - left) & mask, 0, width);
+        int64_t y0 = FFMINMAX(((int64_t) key->viewport.y_min - top) & mask, 0, height);
+        int64_t x1 = FFMINMAX(((int64_t) key->viewport.x_max - left +
+                               key->viewport_align - 1) & mask, 0, width);
+        int64_t y1 = FFMINMAX(((int64_t) key->viewport.y_max - top +
+                               key->viewport_align - 1) & mask, 0, height);
+        if (x1 <= x0 || y1 <= y0)
+            return false;
+        if (!key->filter.be || (x1 - x0 >= 2 && y1 - y0 >= 2)) {
+            left += x0;
+            top += y0;
+            width = x1 - x0;
+            height = y1 - y0;
+        }
+    }
+    if (left > INT_MAX || top > INT_MAX)
         return false;
     unsigned align = 1U << render_priv->engine.align_order;
     size_t stride = ass_align(align, (size_t) width);
@@ -3564,9 +3625,9 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
             ass_copy_bitmap(&render_priv->engine, &v->bm, last->bm);
         v->bm.left += last->pos.x;
         v->bm.top  += last->pos.y;
-    } else if (n_bm && gaussian && blur_fill && !k->viewport_align) {
+    } else if (n_bm && gaussian && blur_fill) {
         Bitmap scratch = {0};
-        if (alloc_composite_scratch(render_priv, &scratch, rect, bord)) {
+        if (alloc_composite_scratch(render_priv, &scratch, rect, bord, k)) {
             for (int i = 0; i < k->bitmap_count; i++)
                 add_composite_bitmap(&render_priv->engine, &scratch,
                                      bitmaps[i].bm, bitmaps[i].pos);
@@ -3590,9 +3651,9 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
             ass_copy_bitmap(&render_priv->engine, &v->bm_o, last_o->bm_o);
         v->bm_o.left += last_o->pos_o.x;
         v->bm_o.top  += last_o->pos_o.y;
-    } else if (n_bm_o && gaussian && !k->viewport_align) {
+    } else if (n_bm_o && gaussian) {
         Bitmap scratch = {0};
-        if (alloc_composite_scratch(render_priv, &scratch, rect_o, bord)) {
+        if (alloc_composite_scratch(render_priv, &scratch, rect_o, bord, k)) {
             for (int i = 0; i < k->bitmap_count; i++)
                 add_composite_bitmap(&render_priv->engine, &scratch,
                                      bitmaps[i].bm_o, bitmaps[i].pos_o);
@@ -5574,7 +5635,20 @@ static int fit_rect(Rect *s, Rect *fixed, int *cnt, int dir)
 static void
 fix_collisions(ASS_Renderer *render_priv, EventImages *imgs, int cnt)
 {
-    Rect *used = ass_realloc_array(NULL, cnt, sizeof(*used));
+    int first = -1, n_collide = 0;
+    for (int i = 0; i < cnt; ++i) {
+        if (imgs[i].detect_collisions && imgs[i].height && imgs[i].width) {
+            if (first < 0)
+                first = i;
+            n_collide++;
+        }
+    }
+    if (!n_collide)
+        return;
+
+    Rect stack_used[32];
+    Rect *used = n_collide <= 32 ? stack_used :
+        ass_realloc_array(NULL, n_collide, sizeof(*used));
     int cnt_used = 0;
     int i, j;
 
@@ -5582,7 +5656,7 @@ fix_collisions(ASS_Renderer *render_priv, EventImages *imgs, int cnt)
         return;
 
     // fill used[] with fixed events
-    for (i = 0; i < cnt; ++i) {
+    for (i = first; i < cnt; ++i) {
         ASS_RenderPriv *priv;
         // VSFilter considers events colliding if their intersections area is non-zero,
         // zero-area events are therefore effectively fixed as well
@@ -5620,10 +5694,11 @@ fix_collisions(ASS_Renderer *render_priv, EventImages *imgs, int cnt)
             }
         }
     }
-    qsort(used, cnt_used, sizeof(*used), cmp_rect_y0);
+    if (cnt_used > 1)
+        qsort(used, cnt_used, sizeof(*used), cmp_rect_y0);
 
     // try to fit other events in free spaces
-    for (i = 0; i < cnt; ++i) {
+    for (i = first; i < cnt; ++i) {
         ASS_RenderPriv *priv;
         if (!imgs[i].detect_collisions || !imgs[i].height  || !imgs[i].width)
             continue;
@@ -5647,7 +5722,8 @@ fix_collisions(ASS_Renderer *render_priv, EventImages *imgs, int cnt)
 
     }
 
-    free(used);
+    if (used != stack_used)
+        free(used);
 }
 
 /**
