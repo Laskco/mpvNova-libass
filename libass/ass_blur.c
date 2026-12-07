@@ -943,7 +943,11 @@ bool ass_gaussian_blur(ASS_Renderer *renderer, Bitmap *bm, const Bitmap *src,
                               stripe_width, output_capacity);
     size_t bytes = (reuse_output ? 2 : 4) * size;
     // Each event worker owns its renderer and scratch; never share this buffer.
-    size_t scratch_limit = (renderer->experimental_edges ? 32 : 16) * 1024 * 1024;
+    size_t scratch_limit = (renderer->experimental_edges ? 16 : 8) * 1024 * 1024;
+#ifdef ASS_EVENT_THREADS
+    if (renderer->is_event_worker)
+        scratch_limit = 4 * 1024 * 1024;
+#endif
     bool borrowed = bytes <= scratch_limit;
     if (borrowed && bytes > renderer->blur_scratch_size) {
         size_t capacity = ass_align(64 * 1024, bytes);

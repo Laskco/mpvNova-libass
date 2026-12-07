@@ -1894,9 +1894,17 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
     if (info->effect_type == EF_KARAOKE_KF)
         ass_outline_update_min_transformed_x(&info->outline->outline[0], m, leftmost_x);
 
-    int pos_shift = 0;
-    if (render_priv->experimental_edges && !info->drawing_text.str)
-        pos_shift = render_priv->experimental_edges >= 2 ? SUBPIXEL_ORDER - 1 : 1;
+    int pos_shift = render_priv->experimental_edges >= 2 ? SUBPIXEL_ORDER :
+                    (render_priv->experimental_edges ? SUBPIXEL_ORDER - 1 : 0);
+    if (pos_shift && info->drawing_text.str) {
+        const ASS_Rect *cb = &info->outline->cbox;
+        int64_t dw = (int64_t) cb->x_max - cb->x_min;
+        int64_t dh = (int64_t) cb->y_max - cb->y_min;
+        // Preserve exact subpixel alignment on large abutting sign/mask polygons
+        // while keeping subpixel snapping for small moving particle drawings.
+        if (dw * fabs(tr->scale.x) > 96 * 64 || dh * fabs(tr->scale.y) > 96 * 64)
+            pos_shift = 0;
+    }
     BitmapHashKey key = {0};
     key.outline = info->outline;
     if (!quantize_transform(m, pos, offset, first, pos_shift, &key))
@@ -3506,7 +3514,12 @@ static bool alloc_composite_scratch(ASS_Renderer *render_priv, Bitmap *bm,
     if (stride > (INT_MAX - align) / (size_t) height)
         return false;
     size_t bytes = stride * (size_t) height + align;
-    if (bytes > 8 * 1024 * 1024)
+    size_t scratch_limit = 4 * 1024 * 1024;
+#ifdef ASS_EVENT_THREADS
+    if (render_priv->is_event_worker)
+        scratch_limit = 2 * 1024 * 1024;
+#endif
+    if (bytes > scratch_limit)
         return false;
     if (bytes > render_priv->composite_scratch_size) {
         size_t cap = ass_align(64 * 1024, bytes);
@@ -4333,10 +4346,11 @@ static void effective_cache_budgets(ASS_Renderer *priv, CacheStore *cache,
 #else
     if (!bitmap_max) {
 #endif
-        // Bitmaps grow with the frame's area, so a smaller frame fits as many in less memory.
+        // Start at a compact working-set budget (48 MB at <=1080p, up to 96 MB at 4K)
+        // and double automatically up to 192 MB only when evicted bitmaps actually return.
         double area = (double) priv->settings.frame_width * priv->settings.frame_height;
-        double scale = FFMINMAX(area / DEFAULT_CACHE_FRAME_AREA,
-                                (double) DEFAULT_CACHE_MIN_SIZE / (BITMAP_CACHE_MAX_SIZE + COMPOSITE_CACHE_MAX_SIZE), 1);
+        double scale = FFMINMAX(area / (4.0 * DEFAULT_CACHE_FRAME_AREA),
+                                (double) DEFAULT_CACHE_MIN_SIZE / (BITMAP_CACHE_MAX_SIZE + COMPOSITE_CACHE_MAX_SIZE), 0.5);
         if (update_growth) {
             size_t returned = ass_cache_take_returned(cache->bitmap_cache) +
                               ass_cache_take_returned(cache->composite_cache) +
