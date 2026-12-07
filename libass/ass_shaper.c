@@ -471,14 +471,29 @@ get_contour_point(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
     return true;
 }
 
-bool ass_create_hb_font(ASS_Font *font, int index)
+bool ass_create_hb_font(ASS_Font *font, int index,
+                        const char *emb_data, size_t emb_size)
 {
     FT_Face face = font->faces[index];
-    hb_face_t *hb_face = hb_face_create_for_tables(get_reference_table, face, NULL);
-    if (hb_face_is_immutable(hb_face))
-        return false;
-
-    hb_face_set_index(hb_face, face->face_index);
+    hb_face_t *hb_face = NULL;
+    if (emb_data && emb_size > 0 && emb_size <= UINT_MAX && FT_IS_SFNT(face)) {
+        hb_blob_t *blob = hb_blob_create(emb_data, (unsigned int) emb_size,
+                                         HB_MEMORY_MODE_READONLY, NULL, NULL);
+        if (hb_blob_get_length(blob) == (unsigned int) emb_size) {
+            hb_face = hb_face_create(blob, (unsigned int) (face->face_index & 0xFFFF));
+            if (hb_face_is_immutable(hb_face) || hb_face_get_glyph_count(hb_face) == 0) {
+                hb_face_destroy(hb_face);
+                hb_face = NULL;
+            }
+        }
+        hb_blob_destroy(blob);
+    }
+    if (!hb_face) {
+        hb_face = hb_face_create_for_tables(get_reference_table, face, NULL);
+        if (hb_face_is_immutable(hb_face))
+            return false;
+        hb_face_set_index(hb_face, face->face_index);
+    }
     hb_face_set_upem(hb_face, face->units_per_EM);
 
     hb_font_t *hb_font = hb_font_create(hb_face);

@@ -522,9 +522,18 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
         }
     }
 
+    const char *emb_data = NULL;
+    size_t emb_size = 0;
     if (stream.func) {
-        face = ass_face_stream(font->library, font->ftlibrary, path,
-                               &stream, index);
+        if (ass_font_stream_embedded_source(&stream, font->library, &emb_data, &emb_size) &&
+            emb_size <= (size_t) LONG_MAX) {
+            if (FT_New_Memory_Face(font->ftlibrary, (const FT_Byte *) emb_data,
+                                   (FT_Long) emb_size, index, &face))
+                face = NULL;
+        } else {
+            face = ass_face_stream(font->library, font->ftlibrary, path,
+                                   &stream, index);
+        }
     } else {
         face = ass_face_open(font->library, font->ftlibrary, path,
                              postscript_name, index);
@@ -540,16 +549,18 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
                                                sizeof(*font->char_indices[0]));
     font->faces[font->n_faces] = face;
     font->faces_uid[font->n_faces] = uid;
-    if (!font->char_indices[font->n_faces] || !ass_create_hb_font(font, font->n_faces)) {
+    if (!font->char_indices[font->n_faces] ||
+        !ass_create_hb_font(font, font->n_faces, emb_data, emb_size)) {
         free(font->char_indices[font->n_faces]);
         font->char_indices[font->n_faces] = NULL;
         FT_Done_Face(face);
         goto fail;
     }
 
-    if (!font->n_faces)
-        ass_font_stream_embedded_source(&stream, font->library,
-                &font->primary_data, &font->primary_size);
+    if (!font->n_faces && emb_data && emb_size) {
+        font->primary_data = emb_data;
+        font->primary_size = emb_size;
+    }
     ret = font->n_faces++;
 
 fail:
