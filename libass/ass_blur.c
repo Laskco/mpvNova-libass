@@ -364,9 +364,28 @@ static inline const int16_t *blur_slice_line(const int16_t *ptr, size_t offs, si
 
 static inline bool blur_neon_vec_is_zero(uint8x16_t v)
 {
+#if defined(__aarch64__)
+    return vmaxvq_u32(vreinterpretq_u32_u8(v)) == 0;
+#else
     uint32x4_t u = vreinterpretq_u32_u8(v);
     uint32x2_t o = vorr_u32(vget_low_u32(u), vget_high_u32(u));
     return (vget_lane_u32(o, 0) | vget_lane_u32(o, 1)) == 0;
+#endif
+}
+
+static inline bool blur_coeff_sym_c0(const int16_t *coeff, int n, uint16_t *c0_out)
+{
+    int32_t sum = 0;
+    for (int i = 0; i < n; i++) {
+        if (coeff[i] < 0)
+            return false;
+        sum += coeff[i];
+    }
+    int32_t c0 = 0x10000 - 2 * sum;
+    if (c0 < 0 || c0 > 0xFFFF)
+        return false;
+    *c0_out = (uint16_t) c0;
+    return true;
 }
 
 static inline uint16x8_t blur_slice_shrink_vec(uint16x8_t p1p, uint16x8_t p1n,
@@ -483,12 +502,11 @@ static void expand_horz_slice_worker(void *arg, unsigned lane, unsigned lanes)
 
 #define SLICE_BLUR_TAP_LANE(acc_lo, acc_hi, vc, v1, v2, pvec, lane) \
     do { \
-        int16x8_t d1_ = vsubq_s16((v1), (vc)); \
-        int16x8_t d2_ = vsubq_s16((v2), (vc)); \
-        (acc_lo) = vmlal_lane_s16((acc_lo), vget_low_s16(d1_),  (pvec), (lane)); \
-        (acc_hi) = vmlal_lane_s16((acc_hi), vget_high_s16(d1_), (pvec), (lane)); \
-        (acc_lo) = vmlal_lane_s16((acc_lo), vget_low_s16(d2_),  (pvec), (lane)); \
-        (acc_hi) = vmlal_lane_s16((acc_hi), vget_high_s16(d2_), (pvec), (lane)); \
+        (void) (vc); \
+        uint16x8_t sum_ = vaddq_u16(vreinterpretq_u16_s16(v1), \
+                                    vreinterpretq_u16_s16(v2)); \
+        (acc_lo) = vmlal_lane_u16((acc_lo), vget_low_u16(sum_),  (pvec), (lane)); \
+        (acc_hi) = vmlal_lane_u16((acc_hi), vget_high_u16(sum_), (pvec), (lane)); \
     } while (0)
 
 #define SLICE_BLUR_HORZ_STEP(N, NEED_PREV2, CHECK_UNIFORM, TAPS_EXPR) \
@@ -504,11 +522,13 @@ static void expand_horz_slice_worker(void *arg, unsigned lane, unsigned lanes)
                 break; \
             } \
         } \
-        int32x4_t acc_lo = vhalf, acc_hi = vhalf; \
         int16x8_t vc = (N == 8) ? s1 : vextq_s16(s1, s0, 8 - N); \
+        uint16x8_t uvc = vreinterpretq_u16_s16(vc); \
+        uint32x4_t acc_lo = vmlal_n_u16(vhalf, vget_low_u16(uvc), uc0); \
+        uint32x4_t acc_hi = vmlal_n_u16(vhalf, vget_high_u16(uvc), uc0); \
         TAPS_EXPR \
-        int16x8_t delta = vcombine_s16(vshrn_n_s32(acc_lo, 16), vshrn_n_s32(acc_hi, 16)); \
-        vst1q_s16(dst, vaddq_s16(vc, delta)); \
+        uint16x8_t out_ = vcombine_u16(vshrn_n_u32(acc_lo, 16), vshrn_n_u32(acc_hi, 16)); \
+        vst1q_s16(dst, vreinterpretq_s16_u16(out_)); \
     } while (0)
 
 typedef struct {
@@ -518,6 +538,7 @@ typedef struct {
     size_t src_w, src_h;
     int radius;
     bool use_uniform;
+    uint16_t c0;
 } HorzBlurSliceCtx;
 
 #define DEFINE_HORZ_BLUR_SLICE(N, NEED_PREV2, TAPS_EXPR) \
@@ -527,10 +548,11 @@ static void blur ## N ## _horz_slice_run(const HorzBlurSliceCtx *c, size_t begin
     size_t step = 8 * c->src_h; \
     size_t src_stripes = (c->src_w + 7) >> 3; \
     size_t interior_start = NEED_PREV2 ? 2 : 1; \
-    int16x4_t p0 = vld1_s16(c->coeff); \
-    int16x4_t p1 = NEED_PREV2 ? vld1_s16(c->coeff + 4) : p0; \
+    uint16x4_t p0 = vreinterpret_u16_s16(vld1_s16(c->coeff)); \
+    uint16x4_t p1 = NEED_PREV2 ? vreinterpret_u16_s16(vld1_s16(c->coeff + 4)) : p0; \
     (void) p0; (void) p1; \
-    int32x4_t vhalf = vdupq_n_s32(0x8000); \
+    uint16_t uc0 = c->c0; \
+    uint32x4_t vhalf = vdupq_n_u32(0x8000); \
     int16_t *dst = c->dst + begin * step; \
     size_t offs = begin * step; \
     for (size_t sx = begin; sx < end; sx++) { \
@@ -585,8 +607,9 @@ static void blur2_horz_slice_run(const HorzBlurSliceCtx *c, size_t begin, size_t
     size_t size = ((c->src_w + 7) & ~(size_t) 7) * c->src_h;
     size_t step = 8 * c->src_h;
     size_t src_stripes = (c->src_w + 7) >> 3;
-    int16x4_t p0 = vld1_s16(c->coeff);
-    int32x4_t vhalf = vdupq_n_s32(0x8000);
+    uint16x4_t p0 = vreinterpret_u16_s16(vld1_s16(c->coeff));
+    uint16_t uc0 = c->c0;
+    uint32x4_t vhalf = vdupq_n_u32(0x8000);
     int16_t *dst = c->dst + begin * step;
     size_t offs = begin * step;
     for (size_t sx = begin; sx < end; sx++) {
@@ -644,8 +667,9 @@ static void blur2_vert16_neon(int16_t *restrict dst, const int16_t *restrict src
 {
     size_t dst_h = src_h + 8;
     size_t rounded_w = (src_w + 7) & ~(size_t) 7;
-    int16x4_t p0 = vld1_s16(coeff);
-    int32x4_t vhalf = vdupq_n_s32(0x8000);
+    uint16x4_t p0 = vreinterpret_u16_s16(vld1_s16(coeff));
+    uint16_t uc0 = (uint16_t) (0x10000 - 2 * ((int32_t) coeff[0] + (int32_t) coeff[1]));
+    uint32x4_t vhalf = vdupq_n_u32(0x8000);
     int16x8_t vzero = vdupq_n_s16(0);
 
     for (size_t x = 0; x < rounded_w; x += 8) {
@@ -675,11 +699,13 @@ static void blur2_vert16_neon(int16_t *restrict dst, const int16_t *restrict src
         int16x8_t rp2 = vld1q_s16(in + 8 * first);
         int16_t *o = out + 8 * out_first;
         for (size_t y = out_first; y < out_end; y++) {
-            int32x4_t acc_lo = vhalf, acc_hi = vhalf;
+            uint16x8_t urc = vreinterpretq_u16_s16(rc);
+            uint32x4_t acc_lo = vmlal_n_u16(vhalf, vget_low_u16(urc), uc0);
+            uint32x4_t acc_hi = vmlal_n_u16(vhalf, vget_high_u16(urc), uc0);
             SLICE_BLUR_TAP_LANE(acc_lo, acc_hi, rc, rm2, rp2, p0, 1);
             SLICE_BLUR_TAP_LANE(acc_lo, acc_hi, rc, rm1, rp1, p0, 0);
-            int16x8_t delta = vcombine_s16(vshrn_n_s32(acc_lo, 16), vshrn_n_s32(acc_hi, 16));
-            vst1q_s16(o, vaddq_s16(rc, delta));
+            uint16x8_t out_ = vcombine_u16(vshrn_n_u32(acc_lo, 16), vshrn_n_u32(acc_hi, 16));
+            vst1q_s16(o, vreinterpretq_s16_u16(out_));
             o += 8;
             rm2 = rm1;
             rm1 = rc;
@@ -1005,11 +1031,14 @@ bool ass_gaussian_blur(ASS_Renderer *renderer, Bitmap *bm, const Bitmap *src,
     {
         bool done = false;
 #if defined(__ARM_NEON)
-        if (engine->align_order == 4) {
+        uint16_t c0_x = 0;
+        if (engine->align_order == 4 &&
+            blur_coeff_sym_c0(blur_x.coeff, blur_x.radius, &c0_x)) {
             bool two_tap_x = blur_x.radius == 4 && !blur_x.coeff[2] && !blur_x.coeff[3];
             HorzBlurSliceCtx bctx = {
                 buf[index ^ 1], buf[index], blur_x.coeff, w, h, blur_x.radius,
-                blur_slice_probe_uniform(buf[index], w, h, blur_x.radius > 4)
+                blur_slice_probe_uniform(buf[index], w, h, blur_x.radius > 4),
+                c0_x
             };
             size_t dst_stripes = (w + 2 * (size_t) blur_x.radius + 7) >> 3;
             done = ass_run_blur_slices(renderer, blur_horz_slice_worker, &bctx, dst_stripes,
@@ -1031,8 +1060,10 @@ bool ass_gaussian_blur(ASS_Renderer *renderer, Bitmap *bm, const Bitmap *src,
         ParamFilterFunc *vert_fn = engine->blur_vert[blur_y.radius - 4];
         size_t vert_weight = (size_t) blur_y.radius;
 #if defined(__ARM_NEON)
+        uint16_t c0_y = 0;
         bool two_tap_y = engine->align_order == 4 &&
-            blur_y.radius == 4 && !blur_y.coeff[2] && !blur_y.coeff[3];
+            blur_y.radius == 4 && !blur_y.coeff[2] && !blur_y.coeff[3] &&
+            blur_coeff_sym_c0(blur_y.coeff, 2, &c0_y);
         if (two_tap_y) {
             vert_fn = blur2_vert16_neon;
             vert_weight = 2;

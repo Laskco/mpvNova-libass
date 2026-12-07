@@ -427,14 +427,28 @@ void ass_expand_vert16_neon(int16_t *restrict dst, const int16_t *restrict src,
     }
 }
 
+static inline bool neon_blur_sym_c0(const int16_t *param, int n, uint16_t *c0_out)
+{
+    int32_t sum = 0;
+    for (int i = 0; i < n; i++) {
+        if (param[i] < 0)
+            return false;
+        sum += param[i];
+    }
+    int32_t c0 = 0x10000 - 2 * sum;
+    if (c0 < 0 || c0 > 0xFFFF)
+        return false;
+    *c0_out = (uint16_t) c0;
+    return true;
+}
+
 #define NEON_BLUR_TAP_LANE(acc_lo, acc_hi, vc, v1, v2, pvec, lane) \
     do { \
-        int16x8_t d1_ = vsubq_s16((v1), (vc)); \
-        int16x8_t d2_ = vsubq_s16((v2), (vc)); \
-        (acc_lo) = vmlal_lane_s16((acc_lo), vget_low_s16(d1_),  (pvec), (lane)); \
-        (acc_hi) = vmlal_lane_s16((acc_hi), vget_high_s16(d1_), (pvec), (lane)); \
-        (acc_lo) = vmlal_lane_s16((acc_lo), vget_low_s16(d2_),  (pvec), (lane)); \
-        (acc_hi) = vmlal_lane_s16((acc_hi), vget_high_s16(d2_), (pvec), (lane)); \
+        (void) (vc); \
+        uint16x8_t sum_ = vaddq_u16(vreinterpretq_u16_s16(v1), \
+                                    vreinterpretq_u16_s16(v2)); \
+        (acc_lo) = vmlal_lane_u16((acc_lo), vget_low_u16(sum_),  (pvec), (lane)); \
+        (acc_hi) = vmlal_lane_u16((acc_hi), vget_high_u16(sum_), (pvec), (lane)); \
     } while (0)
 
 static inline bool neon_vec_is_zero(uint8x16_t v)
@@ -493,11 +507,13 @@ static inline bool blur_horz_probe_uniform(const int16_t *src, size_t src_width,
                 break; \
             } \
         } \
-        int32x4_t acc_lo = vhalf, acc_hi = vhalf; \
         int16x8_t vc = (N == 8) ? s1 : vextq_s16(s1, s0, 8 - N); \
+        uint16x8_t uvc = vreinterpretq_u16_s16(vc); \
+        uint32x4_t acc_lo = vmlal_n_u16(vhalf, vget_low_u16(uvc), uc0); \
+        uint32x4_t acc_hi = vmlal_n_u16(vhalf, vget_high_u16(uvc), uc0); \
         TAPS_EXPR \
-        int16x8_t delta = vcombine_s16(vshrn_n_s32(acc_lo, 16), vshrn_n_s32(acc_hi, 16)); \
-        vst1q_s16(dst, vaddq_s16(vc, delta)); \
+        uint16x8_t out_ = vcombine_u16(vshrn_n_u32(acc_lo, 16), vshrn_n_u32(acc_hi, 16)); \
+        vst1q_s16(dst, vreinterpretq_s16_u16(out_)); \
     } while (0)
 
 #define NEON_BLUR_HORZ_BODY(N, NEED_PREV2, TAPS_EXPR) \
@@ -508,13 +524,18 @@ void ass_blur ## N ## _horz16_neon(int16_t *restrict dst, const int16_t *restric
     ASSUME(!((uintptr_t) dst % 16)); \
     ASSUME(!((uintptr_t) src % 16)); \
     ASSUME(src_width > 0 && src_height > 0); \
+    uint16_t uc0 = 0; \
+    if (__builtin_expect(!neon_blur_sym_c0(param, N, &uc0), 0)) { \
+        ass_blur ## N ## _horz16_c(dst, src, src_width, src_height, param); \
+        return; \
+    } \
     size_t dst_width = src_width + 2 * N; \
     size_t size = ((src_width + 7) & ~(size_t) 7) * src_height; \
     size_t step = 8 * src_height; \
-    int16x4_t p0 = vld1_s16(param); \
-    int16x4_t p1 = NEED_PREV2 ? vld1_s16(param + 4) : p0; \
+    uint16x4_t p0 = vreinterpret_u16_s16(vld1_s16(param)); \
+    uint16x4_t p1 = NEED_PREV2 ? vreinterpret_u16_s16(vld1_s16(param + 4)) : p0; \
     (void) p0; (void) p1; \
-    int32x4_t vhalf = vdupq_n_s32(0x8000); \
+    uint32x4_t vhalf = vdupq_n_u32(0x8000); \
     bool use_uniform = blur_horz_probe_uniform(src, src_width, src_height, NEED_PREV2); \
     size_t offs = 0; \
     size_t interior_start = NEED_PREV2 ? 16 : 8; \
@@ -613,88 +634,110 @@ void ass_blur ## N ## _vert16_neon(int16_t *restrict dst, const int16_t *restric
     ASSUME(!((uintptr_t) dst % 16)); \
     ASSUME(!((uintptr_t) src % 16)); \
     ASSUME(src_width > 0 && src_height > 0); \
+    uint16_t uc0 = 0; \
+    if (__builtin_expect(!neon_blur_sym_c0(param, N, &uc0), 0)) { \
+        ass_blur ## N ## _vert16_c(dst, src, src_width, src_height, param); \
+        return; \
+    } \
     size_t dst_height = src_height + 2 * N; \
     size_t step = 8 * src_height; \
-    int16x4_t p0 = vld1_s16(param); \
-    int16x4_t p1 = NEED_P1 ? vld1_s16(param + 4) : p0; \
+    uint16x4_t p0 = vreinterpret_u16_s16(vld1_s16(param)); \
+    uint16x4_t p1 = NEED_P1 ? vreinterpret_u16_s16(vld1_s16(param + 4)) : p0; \
     (void) p0; (void) p1; \
-    int32x4_t vhalf = vdupq_n_s32(0x8000); \
-    int16x8_t vzero = vdupq_n_s16(0); \
+    uint32x4_t vhalf = vdupq_n_u32(0x8000); \
     size_t y_mid_start = 2 * N; \
     size_t y_mid_end = src_height > y_mid_start ? src_height : y_mid_start; \
     for (size_t x = 0; x < src_width; x += 8) { \
-        int zero_run = 2 * N; \
+        uint64_t prev[2] = {0, 0}; \
+        int same_run = 2 * N; \
         size_t y = 0; \
         size_t top_end = dst_height < y_mid_start ? dst_height : y_mid_start; \
         for (; y < top_end; y++) { \
-            if (y < src_height && !neon_vec_is_zero(vreinterpretq_u8_s16(vld1q_s16(src + y * 8)))) \
-                zero_run = 0; \
-            else \
-                zero_run++; \
-            if (zero_run >= 2 * N + 1) { \
-                vst1q_s16(dst, vzero); \
-                dst += 8; \
-                continue; \
+            uint64_t cur[2] = {0, 0}; \
+            if (y < src_height) \
+                memcpy(cur, src + y * 8, sizeof(cur)); \
+            if (((cur[0] ^ prev[0]) | (cur[1] ^ prev[1])) == 0) { \
+                same_run++; \
+                if (same_run >= 2 * N + 1) { \
+                    memcpy(dst, prev, sizeof(prev)); \
+                    dst += 8; \
+                    continue; \
+                } \
+            } else { \
+                prev[0] = cur[0]; \
+                prev[1] = cur[1]; \
+                same_run = 1; \
             } \
             size_t offs = y * 8; \
-            int32x4_t acc_lo = vhalf, acc_hi = vhalf; \
             int16x8_t vc = vld1q_s16(get_line(src, offs - (size_t) N * 8, step)); \
+            uint16x8_t uvc = vreinterpretq_u16_s16(vc); \
+            uint32x4_t acc_lo = vmlal_n_u16(vhalf, vget_low_u16(uvc), uc0); \
+            uint32x4_t acc_hi = vmlal_n_u16(vhalf, vget_high_u16(uvc), uc0); \
             for (int i = N; i > 0; i--) { \
-                int16x8_t v1 = vld1q_s16(get_line(src, offs - (size_t) (N + i) * 8, step)); \
-                int16x8_t v2 = vld1q_s16(get_line(src, offs - (size_t) (N - i) * 8, step)); \
-                int16x4_t vp = vdup_n_s16(param[i - 1]); \
-                int16x8_t d1 = vsubq_s16(v1, vc); \
-                int16x8_t d2 = vsubq_s16(v2, vc); \
-                acc_lo = vmlal_s16(acc_lo, vget_low_s16(d1), vp); \
-                acc_hi = vmlal_s16(acc_hi, vget_high_s16(d1), vp); \
-                acc_lo = vmlal_s16(acc_lo, vget_low_s16(d2), vp); \
-                acc_hi = vmlal_s16(acc_hi, vget_high_s16(d2), vp); \
+                uint16x8_t v1 = vreinterpretq_u16_s16(vld1q_s16(get_line(src, offs - (size_t) (N + i) * 8, step))); \
+                uint16x8_t v2 = vreinterpretq_u16_s16(vld1q_s16(get_line(src, offs - (size_t) (N - i) * 8, step))); \
+                uint16x8_t s = vaddq_u16(v1, v2); \
+                uint16_t pi = (uint16_t) param[i - 1]; \
+                acc_lo = vmlal_n_u16(acc_lo, vget_low_u16(s), pi); \
+                acc_hi = vmlal_n_u16(acc_hi, vget_high_u16(s), pi); \
             } \
-            int16x8_t delta = vcombine_s16(vshrn_n_s32(acc_lo, 16), vshrn_n_s32(acc_hi, 16)); \
-            vst1q_s16(dst, vaddq_s16(vc, delta)); \
+            uint16x8_t out_ = vcombine_u16(vshrn_n_u32(acc_lo, 16), vshrn_n_u32(acc_hi, 16)); \
+            vst1q_s16(dst, vreinterpretq_s16_u16(out_)); \
             dst += 8; \
         } \
         for (; y < y_mid_end; y++) { \
-            if (!neon_vec_is_zero(vreinterpretq_u8_s16(vld1q_s16(src + y * 8)))) \
-                zero_run = 0; \
-            else \
-                zero_run++; \
-            if (zero_run >= 2 * N + 1) { \
-                vst1q_s16(dst, vzero); \
-                dst += 8; \
-                continue; \
+            uint64_t cur[2]; \
+            memcpy(cur, src + y * 8, sizeof(cur)); \
+            if (((cur[0] ^ prev[0]) | (cur[1] ^ prev[1])) == 0) { \
+                same_run++; \
+                if (same_run >= 2 * N + 1) { \
+                    memcpy(dst, prev, sizeof(prev)); \
+                    dst += 8; \
+                    continue; \
+                } \
+            } else { \
+                prev[0] = cur[0]; \
+                prev[1] = cur[1]; \
+                same_run = 1; \
             } \
             const int16_t *cp = src + (y - N) * 8; \
-            int32x4_t acc_lo = vhalf, acc_hi = vhalf; \
             int16x8_t vc = vld1q_s16(cp); \
+            uint16x8_t uvc = vreinterpretq_u16_s16(vc); \
+            uint32x4_t acc_lo = vmlal_n_u16(vhalf, vget_low_u16(uvc), uc0); \
+            uint32x4_t acc_hi = vmlal_n_u16(vhalf, vget_high_u16(uvc), uc0); \
             INNER_TAPS \
-            int16x8_t delta = vcombine_s16(vshrn_n_s32(acc_lo, 16), vshrn_n_s32(acc_hi, 16)); \
-            vst1q_s16(dst, vaddq_s16(vc, delta)); \
+            uint16x8_t out_ = vcombine_u16(vshrn_n_u32(acc_lo, 16), vshrn_n_u32(acc_hi, 16)); \
+            vst1q_s16(dst, vreinterpretq_s16_u16(out_)); \
             dst += 8; \
         } \
         for (; y < dst_height; y++) { \
-            zero_run++; \
-            if (zero_run >= 2 * N + 1) { \
-                vst1q_s16(dst, vzero); \
-                dst += 8; \
-                continue; \
+            if ((prev[0] | prev[1]) == 0) { \
+                same_run++; \
+                if (same_run >= 2 * N + 1) { \
+                    memset(dst, 0, 16); \
+                    dst += 8; \
+                    continue; \
+                } \
+            } else { \
+                prev[0] = 0; \
+                prev[1] = 0; \
+                same_run = 1; \
             } \
             size_t offs = y * 8; \
-            int32x4_t acc_lo = vhalf, acc_hi = vhalf; \
             int16x8_t vc = vld1q_s16(get_line(src, offs - (size_t) N * 8, step)); \
+            uint16x8_t uvc = vreinterpretq_u16_s16(vc); \
+            uint32x4_t acc_lo = vmlal_n_u16(vhalf, vget_low_u16(uvc), uc0); \
+            uint32x4_t acc_hi = vmlal_n_u16(vhalf, vget_high_u16(uvc), uc0); \
             for (int i = N; i > 0; i--) { \
-                int16x8_t v1 = vld1q_s16(get_line(src, offs - (size_t) (N + i) * 8, step)); \
-                int16x8_t v2 = vld1q_s16(get_line(src, offs - (size_t) (N - i) * 8, step)); \
-                int16x4_t vp = vdup_n_s16(param[i - 1]); \
-                int16x8_t d1 = vsubq_s16(v1, vc); \
-                int16x8_t d2 = vsubq_s16(v2, vc); \
-                acc_lo = vmlal_s16(acc_lo, vget_low_s16(d1), vp); \
-                acc_hi = vmlal_s16(acc_hi, vget_high_s16(d1), vp); \
-                acc_lo = vmlal_s16(acc_lo, vget_low_s16(d2), vp); \
-                acc_hi = vmlal_s16(acc_hi, vget_high_s16(d2), vp); \
+                uint16x8_t v1 = vreinterpretq_u16_s16(vld1q_s16(get_line(src, offs - (size_t) (N + i) * 8, step))); \
+                uint16x8_t v2 = vreinterpretq_u16_s16(vld1q_s16(get_line(src, offs - (size_t) (N - i) * 8, step))); \
+                uint16x8_t s = vaddq_u16(v1, v2); \
+                uint16_t pi = (uint16_t) param[i - 1]; \
+                acc_lo = vmlal_n_u16(acc_lo, vget_low_u16(s), pi); \
+                acc_hi = vmlal_n_u16(acc_hi, vget_high_u16(s), pi); \
             } \
-            int16x8_t delta = vcombine_s16(vshrn_n_s32(acc_lo, 16), vshrn_n_s32(acc_hi, 16)); \
-            vst1q_s16(dst, vaddq_s16(vc, delta)); \
+            uint16x8_t out_ = vcombine_u16(vshrn_n_u32(acc_lo, 16), vshrn_n_u32(acc_hi, 16)); \
+            vst1q_s16(dst, vreinterpretq_s16_u16(out_)); \
             dst += 8; \
         } \
         src += step; \

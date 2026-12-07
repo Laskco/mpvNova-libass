@@ -381,12 +381,57 @@ endfunc
 .endm
 
 /*
+ * load_tap
+ * Extract horizontally offset source line for symmetric tap pre-add
+ */
+
+.macro load_tap dst, line0, line1, line2, pos
+.if \pos == 0
+    mov \dst\().16b, \line2\().16b
+.elseif \pos > 0 && \pos < 8
+    ext \dst\().16b, \line1\().16b, \line2\().16b, 16 - 2 * \pos
+.elseif \pos == 8
+    mov \dst\().16b, \line1\().16b
+.elseif \pos > 8 && \pos < 16
+    ext \dst\().16b, \line0\().16b, \line1\().16b, 32 - 2 * \pos
+.elseif \pos == 16
+    mov \dst\().16b, \line0\().16b
+.else
+.error "invalid pos"
+.endif
+.endm
+
+/*
+ * calc_blur_sym
+ * Bit-exact symmetric tap pre-add filter (50% fewer NEON MACs).
+ * Requires all param[i] >= 0 and c0 = 0x10000 - 2 * sum(param) in [0, 0xFFFF].
+ */
+
+.macro calc_blur_sym dst, line0, line1, line2, n, center, params, vc0, vtmp1, vtmp2, vtmp3, vtmp4
+    movi \vtmp1\().4s, 0x80, lsl 8
+    movi \vtmp2\().4s, 0x80, lsl 8
+    umlal \vtmp1\().4s, \center\().4h, \vc0\().h[0]
+    umlal2 \vtmp2\().4s, \center\().8h, \vc0\().h[0]
+.set pos, 0
+.rept \n
+    load_tap \vtmp3, \line0, \line1, \line2, (\n - pos - 1)
+    load_tap \vtmp4, \line0, \line1, \line2, (\n + pos + 1)
+    add \vtmp3\().8h, \vtmp3\().8h, \vtmp4\().8h
+    umlal \vtmp1\().4s, \vtmp3\().4h, \params\().h[pos]
+    umlal2 \vtmp2\().4s, \vtmp3\().8h, \params\().h[pos]
+.set pos, pos + 1
+.endr
+    uzp2 \vtmp1\().8h, \vtmp1\().8h, \vtmp2\().8h
+    st1 {\vtmp1\().8h}, [\dst], 16
+.endm
+
+/*
  * void blur_horz(int16_t *dst, const int16_t *src,
  *                size_t src_width, size_t src_height,
  *                const int16_t *param);
  */
 
-.macro blur_horz_loop n, uniform
+.macro blur_horz_loop n, uniform, sym
     ld1 {v0.8h}, [x4]
     lsl x4, x2, 1
     add x4, x4, 15
@@ -424,9 +469,17 @@ endfunc
 
 .if \n < 8
     ext v7.16b, v2.16b, v3.16b, 16 - 2 * \n
+.if \sym
+    calc_blur_sym x0, v1, v2, v3, \n, v7, v0, v6, v4, v5, v16, v17
+.else
     calc_blur x0, v1, v2, v3, \n, v7, v0, v4, v5, v6
+.endif
+.else
+.if \sym
+    calc_blur_sym x0, v1, v2, v3, \n, v2, v0, v6, v4, v5, v16, v17
 .else
     calc_blur x0, v1, v2, v3, \n, v2, v0, v4, v5, v6
+.endif
 .endif
 
 2:
@@ -445,6 +498,20 @@ endfunc
 
 .macro blur_horz n
 function blur\n\()_horz16_neon, export=1
+    mov w11, 0x10000
+    mov w12, 0
+.set idx, 0
+.rept \n
+    ldrsh w13, [x4, 2 * idx]
+    orr w12, w12, w13
+    sub w11, w11, w13, lsl 1
+.set idx, idx + 1
+.endr
+    tbnz w12, 31, 9f
+    lsr w13, w11, 16
+    cbnz w13, 9f
+    dup v18.8h, w11
+
     cmp x2, 128
     b.lo 5f
     cmp x3, 32
@@ -496,9 +563,13 @@ function blur\n\()_horz16_neon, export=1
     b.ne 6b
     cmp w16, 12
     b.lo 5f
-    blur_horz_loop \n, 1
+    mov v6.16b, v18.16b
+    blur_horz_loop \n, 1, 1
 5:
-    blur_horz_loop \n, 0
+    mov v6.16b, v18.16b
+    blur_horz_loop \n, 0, 1
+9:
+    blur_horz_loop \n, 0, 0
 endfunc
 .endm
 
@@ -544,24 +615,72 @@ blur_horz 8
     st1 {v2.8h}, [x0], 16
 .endm
 
-.macro blur_vert n
-function blur\n\()_vert16_neon, export=1
-    ld1 {v0.8h}, [x4]
-    lsl x3, x3, 4
-    movrel x4, words_zero
-    sub x4, x4, x1
-    // The unsigned interior interval is empty for heights <= 2 * n.
-    subs x10, x3, 32 * \n
-    csel x10, x10, xzr, hs
+.macro calc_blur_vert_sym n, direct
+    movi v2.4s, 0x80, lsl 8
+    movi v3.4s, 0x80, lsl 8
+    umlal v2.4s, v1.4h, v6.h[0]
+    umlal2 v3.4s, v1.8h, v6.h[0]
+.set pos, 0
+.rept \n
+.if \direct
+    ldur q4, [x9, -16 * (pos + 1)]
+    ldr q5, [x9, 16 * (pos + 1)]
+.else
+    sub x8, x6, 16 * (pos + 1)
+    load_line v4, x1, x8, x3, x4, x7
+    add x8, x6, 16 * (pos + 1)
+    load_line v5, x1, x8, x3, x4, x7
+.endif
+    add v4.8h, v4.8h, v5.8h
+    umlal v2.4s, v4.4h, v0.h[pos]
+    umlal2 v3.4s, v4.8h, v0.h[pos]
+.set pos, pos + 1
+.endr
+    uzp2 v2.8h, v2.8h, v3.8h
+    st1 {v2.8h}, [x0], 16
+.endm
+
+.macro blur_vert_loop n, sym
 0:
     add x5, x3, 32 * \n
     mov x6, -16 * \n
+    mov x15, 0
+    mov x16, 0
+    mov w14, 2 * \n
 1:
+    add x11, x6, 16 * \n
+    cmp x11, x3
+    b.hs 6f
+    add x11, x1, x11
+    ldp x12, x13, [x11]
+    b 7f
+6:
+    mov x12, 0
+    mov x13, 0
+7:
+    eor x17, x12, x15
+    eor x11, x13, x16
+    orr x17, x17, x11
+    cbnz x17, 4f
+    add w14, w14, 1
+    cmp w14, 2 * \n + 1
+    b.lo 5f
+    stp x15, x16, [x0], 16
+    b 2f
+4:
+    mov x15, x12
+    mov x16, x13
+    mov w14, 1
+5:
     sub x9, x6, 16 * \n
     cmp x9, x10
     b.lo 3f
     load_line v1, x1, x6, x3, x4, x7
+.if \sym
+    calc_blur_vert_sym \n, 0
+.else
     calc_blur_vert \n, 0
+.endif
 2:
     subs x5, x5, 16
     add x6, x6, 16
@@ -574,8 +693,39 @@ function blur\n\()_vert16_neon, export=1
 3:
     add x9, x1, x6
     ldr q1, [x9]
+.if \sym
+    calc_blur_vert_sym \n, 1
+.else
     calc_blur_vert \n, 1
+.endif
     b 2b
+.endm
+
+.macro blur_vert n
+function blur\n\()_vert16_neon, export=1
+    ld1 {v0.8h}, [x4]
+    mov w11, 0x10000
+    mov w12, 0
+.set idx, 0
+.rept \n
+    ldrsh w13, [x4, 2 * idx]
+    orr w12, w12, w13
+    sub w11, w11, w13, lsl 1
+.set idx, idx + 1
+.endr
+    lsl x3, x3, 4
+    movrel x4, words_zero
+    sub x4, x4, x1
+    // The unsigned interior interval is empty for heights <= 2 * n.
+    subs x10, x3, 32 * \n
+    csel x10, x10, xzr, hs
+    tbnz w12, 31, 9f
+    lsr w13, w11, 16
+    cbnz w13, 9f
+    dup v6.8h, w11
+    blur_vert_loop \n, 1
+9:
+    blur_vert_loop \n, 0
 endfunc
 .endm
 

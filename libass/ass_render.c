@@ -3597,6 +3597,41 @@ static void add_composite_bitmap(const BitmapEngine *engine, Bitmap *dst,
                         x1 - x0, y1 - y0);
 }
 
+static bool try_cropped_single_blur(ASS_Renderer *render_priv, Bitmap *dst,
+                                    const Bitmap *src, ASS_Vector pos,
+                                    const CompositeHashKey *k,
+                                    double r2x, double r2y)
+{
+    int64_t left0 = (int64_t) pos.x + src->left;
+    int64_t top0 = (int64_t) pos.y + src->top;
+    int64_t w0 = src->w;
+    int64_t h0 = src->h;
+    int64_t mask = -(int64_t) k->viewport_align;
+    int64_t x0 = FFMINMAX(((int64_t) k->viewport.x_min - left0) & mask, 0, w0);
+    int64_t y0 = FFMINMAX(((int64_t) k->viewport.y_min - top0) & mask, 0, h0);
+    int64_t x1 = FFMINMAX(((int64_t) k->viewport.x_max - left0 +
+                           k->viewport_align - 1) & mask, 0, w0);
+    int64_t y1 = FFMINMAX(((int64_t) k->viewport.y_max - top0 +
+                           k->viewport_align - 1) & mask, 0, h0);
+    if (x1 <= x0 || y1 <= y0)
+        return true;
+    unsigned align = 1U << render_priv->engine.align_order;
+    if (((size_t) x0 & (align - 1)) != 0 || (((size_t) (x1 - x0)) & 7) != 0)
+        return false;
+    if (left0 + x0 < INT_MIN || left0 + x0 > INT_MAX ||
+        top0 + y0 < INT_MIN || top0 + y0 > INT_MAX)
+        return false;
+    Bitmap view = {
+        .left = (int32_t) (left0 + x0),
+        .top = (int32_t) (top0 + y0),
+        .w = (int32_t) (x1 - x0),
+        .h = (int32_t) (y1 - y0),
+        .stride = src->stride,
+        .buffer = src->buffer + (ptrdiff_t) y0 * src->stride + x0,
+    };
+    return ass_gaussian_blur(render_priv, dst, &view, r2x, r2y);
+}
+
 size_t ass_composite_construct(void *key, void *value, void *priv)
 {
     struct composite_construct_ctx *ctx = priv;
@@ -3681,18 +3716,23 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
         v->bm.left += last->pos.x;
         v->bm.top  += last->pos.y;
     } else if (n_bm && gaussian && blur_fill) {
-        Bitmap scratch = {0};
-        if (alloc_composite_scratch(render_priv, &scratch, rect, bord, k)) {
-            for (int i = 0; i < k->bitmap_count; i++)
-                add_composite_bitmap(&render_priv->engine, &scratch,
-                                     bitmaps[i].bm, bitmaps[i].pos);
-            fill_blurred = ass_gaussian_blur(render_priv, &v->bm, &scratch, r2x, r2y);
-            if (!fill_blurred)
-                ass_copy_bitmap(&render_priv->engine, &v->bm, &scratch);
-        } else if (alloc_composite_bitmap(&render_priv->engine, &v->bm, rect, bord, k)) {
-            for (int i = 0; i < k->bitmap_count; i++)
-                add_composite_bitmap(&render_priv->engine, &v->bm,
-                                     bitmaps[i].bm, bitmaps[i].pos);
+        if (!bord && n_bm == 1 && k->viewport_align)
+            fill_blurred = try_cropped_single_blur(render_priv, &v->bm,
+                                                   last->bm, last->pos, k, r2x, r2y);
+        if (!fill_blurred) {
+            Bitmap scratch = {0};
+            if (alloc_composite_scratch(render_priv, &scratch, rect, bord, k)) {
+                for (int i = 0; i < k->bitmap_count; i++)
+                    add_composite_bitmap(&render_priv->engine, &scratch,
+                                         bitmaps[i].bm, bitmaps[i].pos);
+                fill_blurred = ass_gaussian_blur(render_priv, &v->bm, &scratch, r2x, r2y);
+                if (!fill_blurred)
+                    ass_copy_bitmap(&render_priv->engine, &v->bm, &scratch);
+            } else if (alloc_composite_bitmap(&render_priv->engine, &v->bm, rect, bord, k)) {
+                for (int i = 0; i < k->bitmap_count; i++)
+                    add_composite_bitmap(&render_priv->engine, &v->bm,
+                                         bitmaps[i].bm, bitmaps[i].pos);
+            }
         }
     } else if (n_bm && alloc_composite_bitmap(&render_priv->engine, &v->bm, rect, bord, k)) {
         for (int i = 0; i < k->bitmap_count; i++)
@@ -3707,18 +3747,23 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
         v->bm_o.left += last_o->pos_o.x;
         v->bm_o.top  += last_o->pos_o.y;
     } else if (n_bm_o && gaussian) {
-        Bitmap scratch = {0};
-        if (alloc_composite_scratch(render_priv, &scratch, rect_o, bord, k)) {
-            for (int i = 0; i < k->bitmap_count; i++)
-                add_composite_bitmap(&render_priv->engine, &scratch,
-                                     bitmaps[i].bm_o, bitmaps[i].pos_o);
-            outline_blurred = ass_gaussian_blur(render_priv, &v->bm_o, &scratch, r2x, r2y);
-            if (!outline_blurred)
-                ass_copy_bitmap(&render_priv->engine, &v->bm_o, &scratch);
-        } else if (alloc_composite_bitmap(&render_priv->engine, &v->bm_o, rect_o, bord, k)) {
-            for (int i = 0; i < k->bitmap_count; i++)
-                add_composite_bitmap(&render_priv->engine, &v->bm_o,
-                                     bitmaps[i].bm_o, bitmaps[i].pos_o);
+        if (!bord && n_bm_o == 1 && k->viewport_align)
+            outline_blurred = try_cropped_single_blur(render_priv, &v->bm_o,
+                                                      last_o->bm_o, last_o->pos_o, k, r2x, r2y);
+        if (!outline_blurred) {
+            Bitmap scratch = {0};
+            if (alloc_composite_scratch(render_priv, &scratch, rect_o, bord, k)) {
+                for (int i = 0; i < k->bitmap_count; i++)
+                    add_composite_bitmap(&render_priv->engine, &scratch,
+                                         bitmaps[i].bm_o, bitmaps[i].pos_o);
+                outline_blurred = ass_gaussian_blur(render_priv, &v->bm_o, &scratch, r2x, r2y);
+                if (!outline_blurred)
+                    ass_copy_bitmap(&render_priv->engine, &v->bm_o, &scratch);
+            } else if (alloc_composite_bitmap(&render_priv->engine, &v->bm_o, rect_o, bord, k)) {
+                for (int i = 0; i < k->bitmap_count; i++)
+                    add_composite_bitmap(&render_priv->engine, &v->bm_o,
+                                         bitmaps[i].bm_o, bitmaps[i].pos_o);
+            }
         }
     } else if (n_bm_o && alloc_composite_bitmap(&render_priv->engine, &v->bm_o, rect_o, bord, k)) {
         for (int i = 0; i < k->bitmap_count; i++)
