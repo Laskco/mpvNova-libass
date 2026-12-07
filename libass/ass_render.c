@@ -173,6 +173,11 @@ ASS_Renderer *ass_renderer_init(ASS_Library *library)
     if (priv->experimental_edges)
         ass_msg(library, MSGL_INFO, "Experimental ASS edge processing enabled (level %d)",
                 priv->experimental_edges);
+#ifdef ASS_EVENT_THREADS
+    const char *threads_env = getenv("LIBASS_RENDER_THREADS");
+    priv->render_threads_set = threads_env != NULL;
+    priv->render_threads_limit = threads_env ? atoi(threads_env) : 4;
+#endif
     // images_root and related stuff is zero-filled in calloc
 
     unsigned flags = ASS_CPU_FLAG_ALL;
@@ -4886,9 +4891,8 @@ static void event_pool_done(struct ass_event_pool *pool)
 
 static struct ass_event_pool *event_pool_init(ASS_Renderer *owner)
 {
-    const char *value = getenv("LIBASS_RENDER_THREADS");
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    int threads = value ? atoi(value) : 4;
+    int threads = owner->render_threads_limit;
     threads = FFMIN(FFMIN(threads, 4), cpus);
     if (threads <= 1) return NULL;
     struct ass_event_pool *pool = calloc(1, sizeof(*pool));
@@ -4951,7 +4955,8 @@ static bool event_pool_prepare_events(struct ass_event_pool *pool)
 
 static bool certify_primary_events(ASS_Renderer *priv, ASS_Track *track,
                                     long long now, struct ass_event_pool *pool,
-                                    unsigned occupied)
+                                    unsigned occupied, const EventTask *tasks,
+                                    int n_tasks)
 {
     RenderContext *state = &priv->state;
     priv->primary_preflight = true;
@@ -4964,9 +4969,10 @@ static bool certify_primary_events(ASS_Renderer *priv, ASS_Track *track,
                 goto reject;
         }
     }
-    for (int i = 0; i < track->n_events; i++) {
-        ASS_Event *event = track->events + i;
-        if (!(event->Start <= now && now < event->Start + event->Duration))
+    int limit = tasks ? n_tasks : track->n_events;
+    for (int i = 0; i < limit; i++) {
+        ASS_Event *event = track->events + (tasks ? tasks[i].event_index : i);
+        if (!tasks && !(event->Start <= now && now < event->Start + event->Duration))
             continue;
         if (event->Style < 0 || event->Style >= track->n_styles || !event->Text)
             goto reject;
@@ -5051,8 +5057,7 @@ bool ass_run_vertical_filter(ASS_Renderer *renderer, FilterFunc *plain,
     struct ass_event_pool *pool = renderer->event_pool;
     if (pool && pool->job_kind != JOB_IDLE)
         return false;
-    const char *value = getenv("LIBASS_RENDER_THREADS");
-    if (value && atoi(value) <= 1)
+    if (renderer->render_threads_set && renderer->render_threads_limit <= 1)
         return false;
     if (!pool) {
         pool = event_pool_init(renderer);
@@ -5088,8 +5093,7 @@ bool ass_run_blur_slices(ASS_Renderer *renderer, BlurSliceFunc *fn, void *ctx,
     struct ass_event_pool *pool = renderer->event_pool;
     if (pool && pool->job_kind != JOB_IDLE)
         return false;
-    const char *value = getenv("LIBASS_RENDER_THREADS");
-    if (value && atoi(value) <= 1)
+    if (renderer->render_threads_set && renderer->render_threads_limit <= 1)
         return false;
     if (!pool) {
         pool = event_pool_init(renderer);
@@ -5115,12 +5119,15 @@ bool ass_run_blur_slices(ASS_Renderer *renderer, BlurSliceFunc *fn, void *ctx,
 }
 
 static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
-                                   long long now, int *rendered)
+                                   long long now, int *rendered,
+                                   int *serial_events, int serial_cap,
+                                   int *serial_active)
 {
     struct ass_event_pool *pool = priv->event_pool;
     bool preflight_attempted = false;
     int prev_active = priv->last_active_events;
     int active = 0;
+    *serial_active = -1;
     if (priv->custom_font_provider)
         goto serial;
     for (int i = 0; i < track->n_events; i++) {
@@ -5128,20 +5135,22 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
         if (event->Start <= now && now < event->Start + event->Duration) {
             if (pool && active < pool->capacity)
                 pool->events[active] = (EventTask) {i, 0, 0};
+            if (active < serial_cap)
+                serial_events[active] = i;
             active++;
         }
     }
     priv->last_active_events = active;
+    *serial_active = active;
     bool collected = pool && active <= pool->capacity;
     if (active < 2)
         goto serial;
     bool spike = active >= 12 || (active >= 6 && active > prev_active + 4);
     bool expensive = active >= 2 && (priv->last_event_render_ns > 4000000 || spike);
-    const char *value = getenv("LIBASS_RENDER_THREADS");
-    if (value && atoi(value) <= 1)
+    if (priv->render_threads_set && priv->render_threads_limit <= 1)
         goto serial;
     bool legacy = pool && pool->legacy_events;
-    legacy |= active >= 32 || (priv->experimental_edges && expensive) || value;
+    legacy |= active >= 32 || (priv->experimental_edges && expensive) || priv->render_threads_set;
     bool restricted = !legacy;
     if (restricted) {
         if (priv->primary_retry_frames) {
@@ -5150,9 +5159,11 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
         }
         if (priv->experimental_edges || !expensive)
             goto serial;
-        preflight_attempted = true;
-        if (!certify_primary_events(priv, track, now, NULL, 0))
-            goto serial;
+        if (!pool || !pool->event_ready) {
+            preflight_attempted = true;
+            if (!certify_primary_events(priv, track, now, NULL, 0, NULL, 0))
+                goto serial;
+        }
     }
     if (!pool || !pool->event_ready) {
         if (!pool) {
@@ -5352,8 +5363,11 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
             goto serial;
     }
     // Resource readiness is not admission: certify every restricted frame.
-    if (restricted && !certify_primary_events(priv, track, now, pool, occupied))
-        goto serial;
+    if (restricted) {
+        preflight_attempted = true;
+        if (!certify_primary_events(priv, track, now, pool, occupied, pool->events, active))
+            goto serial;
+    }
     set_pool_cache_limits(pool, pool->glyph_budget, pool->bitmap_budget, pool->composite_budget);
     pthread_mutex_lock(&pool->lock);
     pool->job_kind = JOB_EVENTS;
@@ -5743,22 +5757,41 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
     int cnt = 0;
     bool parallel = false;
 #ifdef ASS_EVENT_THREADS
-    parallel = render_events_parallel(priv, track, now, &cnt);
+    int serial_events[64];
+    int serial_active = -1;
+    parallel = render_events_parallel(priv, track, now, &cnt,
+                                      serial_events, 64, &serial_active);
     uint64_t event_start = !parallel ? fle_clock() : 0;
 #endif
-    if (!parallel)
-    for (int i = 0; i < track->n_events; i++) {
-        ASS_Event *event = track->events + i;
-        if ((event->Start <= now)
-            && (now < (event->Start + event->Duration))) {
-            if (cnt >= priv->eimg_size) {
-                priv->eimg_size += 100;
-                priv->eimg =
-                    realloc(priv->eimg,
-                            priv->eimg_size * sizeof(EventImages));
+    if (!parallel) {
+#ifdef ASS_EVENT_THREADS
+        if (serial_active >= 0 && serial_active <= 64) {
+            for (int k = 0; k < serial_active; k++) {
+                ASS_Event *event = track->events + serial_events[k];
+                if (cnt >= priv->eimg_size) {
+                    priv->eimg_size += 100;
+                    priv->eimg =
+                        realloc(priv->eimg,
+                                priv->eimg_size * sizeof(EventImages));
+                }
+                if (ass_render_event(&priv->state, event, priv->eimg + cnt))
+                    cnt++;
             }
-            if (ass_render_event(&priv->state, event, priv->eimg + cnt))
-                cnt++;
+        } else
+#endif
+        for (int i = 0; i < track->n_events; i++) {
+            ASS_Event *event = track->events + i;
+            if ((event->Start <= now)
+                && (now < (event->Start + event->Duration))) {
+                if (cnt >= priv->eimg_size) {
+                    priv->eimg_size += 100;
+                    priv->eimg =
+                        realloc(priv->eimg,
+                                priv->eimg_size * sizeof(EventImages));
+                }
+                if (ass_render_event(&priv->state, event, priv->eimg + cnt))
+                    cnt++;
+            }
         }
     }
 

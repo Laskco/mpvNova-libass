@@ -398,6 +398,8 @@ struct ass_renderer {
     bool primary_preflight, primary_preflight_failed;
     unsigned primary_retry_frames;
     int last_active_events;
+    bool render_threads_set;
+    int render_threads_limit;
 #endif
     int experimental_edges;
     ASS_Outline raster_outline[2];
