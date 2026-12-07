@@ -156,16 +156,26 @@ static bool check_par_allocations(ASS_Shaper *shaper, size_t n_pars)
     return true;
 }
 
-/**
- * \brief Free shaper and related data
- */
-void ass_shaper_free(ASS_Shaper *shaper)
+void ass_shaper_empty_cache(ASS_Shaper *shaper)
 {
+    if (!shaper)
+        return;
     for (int i = 0; i < SHAPER_FONT_CACHE_SIZE; i++) {
         hb_shape_plan_destroy(shaper->font_cache[i].plan);
         hb_font_destroy(shaper->font_cache[i].hb_font);
         ass_cache_dec_ref(shaper->font_cache[i].key.font);
     }
+    memset(shaper->font_cache, 0, sizeof(shaper->font_cache));
+    shaper->font_cache_next = 0;
+    memset(shaper->single_glyph_cache, 0, sizeof(shaper->single_glyph_cache));
+}
+
+/**
+ * \brief Free shaper and related data
+ */
+void ass_shaper_free(ASS_Shaper *shaper)
+{
+    ass_shaper_empty_cache(shaper);
     free(shaper->ctypes);
 #ifdef USE_FRIBIDI_EX_API
     free(shaper->btypes);

@@ -3488,7 +3488,7 @@ static bool alloc_composite_scratch(ASS_Renderer *render_priv, Bitmap *bm,
     if (bytes > 8 * 1024 * 1024)
         return false;
     if (bytes > render_priv->composite_scratch_size) {
-        size_t cap = ass_align(256 * 1024, bytes);
+        size_t cap = ass_align(64 * 1024, bytes);
         void *buf = ass_aligned_alloc(align, cap, false);
         if (!buf)
             return false;
@@ -3496,6 +3496,7 @@ static bool alloc_composite_scratch(ASS_Renderer *render_priv, Bitmap *bm,
         render_priv->composite_scratch = buf;
         render_priv->composite_scratch_size = cap;
     }
+    render_priv->composite_scratch_frame = render_priv->scratch_frame;
     memset(render_priv->composite_scratch, 0, bytes);
     bm->left = (int32_t) left;
     bm->top = (int32_t) top;
@@ -4358,6 +4359,20 @@ static void check_cache_limits(ASS_Renderer *priv, CacheStore *cache)
     ass_cache_cut_stale(cache->outline_cache, cache->glyph_max, outline_floor,
                         STALE_CACHE_FRAMES);
     ass_cache_cut(cache->shape_cache, cache->glyph_max ? SHAPE_CACHE_MAX_SIZE : 0);
+
+    priv->scratch_frame++;
+    if (priv->blur_scratch && priv->blur_scratch_size > 512 * 1024 &&
+        priv->scratch_frame - priv->blur_scratch_frame >= STALE_CACHE_FRAMES) {
+        ass_aligned_free(priv->blur_scratch);
+        priv->blur_scratch = NULL;
+        priv->blur_scratch_size = 0;
+    }
+    if (priv->composite_scratch && priv->composite_scratch_size > 256 * 1024 &&
+        priv->scratch_frame - priv->composite_scratch_frame >= STALE_CACHE_FRAMES) {
+        ass_aligned_free(priv->composite_scratch);
+        priv->composite_scratch = NULL;
+        priv->composite_scratch_size = 0;
+    }
 }
 
 static void setup_shaper(ASS_Shaper *shaper, ASS_Renderer *render_priv)
@@ -4646,6 +4661,7 @@ struct ass_event_pool {
     size_t glyph_budget, bitmap_budget, composite_budget;
     size_t worker_glyph_limit, worker_bitmap_limit, worker_composite_limit;
     int serial_frames;
+    unsigned hot_frames;
     unsigned lane_shift;
     bool measure_events;
     const ASS_Track *cost_track;
@@ -4778,6 +4794,23 @@ static void restore_serial_cache_limits(struct ass_event_pool *pool)
         pool->composite_budget - pool->worker_composite_limit * (size_t) pool->count;
     if (!pool->worker_glyph_limit && !pool->worker_bitmap_limit &&
         !pool->worker_composite_limit) {
+        for (int i = 0; i < pool->count; i++) {
+            ASS_Renderer *worker = pool->workers[i].renderer;
+            ass_aligned_free(worker->blur_scratch);
+            worker->blur_scratch = NULL;
+            worker->blur_scratch_size = 0;
+            ass_aligned_free(worker->composite_scratch);
+            worker->composite_scratch = NULL;
+            worker->composite_scratch_size = 0;
+            ass_outline_free(&worker->raster_outline[0]);
+            ass_outline_free(&worker->raster_outline[1]);
+            ass_rasterizer_shrink(&worker->state.rasterizer);
+            worker->state.last_font = NULL;
+            ass_shaper_empty_cache(worker->state.shaper);
+            ass_cache_empty(worker->cache.face_size_metrics_cache);
+            ass_cache_empty(worker->cache.metrics_cache);
+            ass_cache_empty(worker->cache.font_cache);
+        }
         pool->cache_split = false;
         if (pool->adaptive_default) {
             pool->owner->cache.bitmap_max_size = 0;
@@ -5245,6 +5278,9 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
             if (!certify_primary_events(priv, track, now, NULL, 0, NULL, 0))
                 goto serial;
         }
+    } else if (!expensive && active < 8 && !priv->render_threads_set &&
+               (!pool || !pool->hot_frames)) {
+        goto serial;
     }
     if (!pool || !pool->event_ready) {
         if (!pool) {
@@ -5257,6 +5293,10 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
     }
     if (legacy)
         pool->legacy_events = true;
+    if (expensive || active >= 8)
+        pool->hot_frames = 16;
+    else if (pool->hot_frames)
+        pool->hot_frames--;
     unsigned desired_shift = pool->lane_shift;
     if (active >= 640)
         desired_shift = 3;
@@ -5449,7 +5489,13 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
         if (!certify_primary_events(priv, track, now, pool, occupied, pool->events, active))
             goto serial;
     }
+    bool was_split = pool->cache_split;
     set_pool_cache_limits(pool, pool->glyph_budget, pool->bitmap_budget, pool->composite_budget);
+    if (!was_split) {
+        ass_cache_cut(pool->owner->cache.composite_cache, pool->owner->cache.composite_max_size);
+        ass_cache_cut(pool->owner->cache.bitmap_cache, pool->owner->cache.bitmap_max_size);
+        ass_cache_cut(pool->owner->cache.outline_cache, pool->owner->cache.glyph_max);
+    }
     pthread_mutex_lock(&pool->lock);
     pool->job_kind = JOB_EVENTS;
     start_worker_job(pool, occupied);

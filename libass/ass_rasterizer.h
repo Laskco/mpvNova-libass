@@ -57,6 +57,7 @@ typedef struct {
 } RasterizerData;
 
 bool ass_rasterizer_init(const BitmapEngine *engine, RasterizerData *rst, int outline_error);
+void ass_rasterizer_shrink(RasterizerData *rst);
 void ass_rasterizer_done(RasterizerData *rst);
 
 /**

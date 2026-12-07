@@ -946,7 +946,7 @@ bool ass_gaussian_blur(ASS_Renderer *renderer, Bitmap *bm, const Bitmap *src,
     size_t scratch_limit = (renderer->experimental_edges ? 32 : 16) * 1024 * 1024;
     bool borrowed = bytes <= scratch_limit;
     if (borrowed && bytes > renderer->blur_scratch_size) {
-        size_t capacity = ass_align(1024 * 1024, bytes);
+        size_t capacity = ass_align(64 * 1024, bytes);
         void *buffer = ass_aligned_alloc(2 * stripe_width, capacity, false);
         if (buffer) {
             ass_aligned_free(renderer->blur_scratch);
@@ -956,6 +956,8 @@ bool ass_gaussian_blur(ASS_Renderer *renderer, Bitmap *bm, const Bitmap *src,
             borrowed = false;
         }
     }
+    if (borrowed)
+        renderer->blur_scratch_frame = renderer->scratch_frame;
     int16_t *tmp = borrowed ? renderer->blur_scratch :
         ass_aligned_alloc(2 * stripe_width, bytes, false);
     if (!tmp)

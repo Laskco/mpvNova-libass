@@ -24,6 +24,7 @@
 #include <stdint.h>
 
 #include "ass_render.h"
+#include "ass_shaper.h"
 #include "ass_utils.h"
 
 static void ass_reconfigure(ASS_Renderer *priv)
@@ -172,6 +173,8 @@ static void set_fonts_from(ASS_Renderer *priv, const char *default_font,
 
     ass_cache_empty(priv->cache.font_cache);
     priv->state.last_font = NULL;
+    ass_shaper_empty_cache(priv->state.shaper);
+    ass_cache_empty(priv->cache.face_size_metrics_cache);
     ass_cache_empty(priv->cache.metrics_cache);
     ass_cache_empty(priv->cache.shape_cache);
 

@@ -408,8 +408,11 @@ struct ass_renderer {
     ASS_Outline raster_outline[2];
     void *blur_scratch;
     size_t blur_scratch_size;
+    unsigned blur_scratch_frame;
     void *composite_scratch;
     size_t composite_scratch_size;
+    unsigned composite_scratch_frame;
+    unsigned scratch_frame;
     BlurMethodCacheEntry blur_methods[8];
     unsigned blur_method_next;
     uint64_t last_event_render_ns;

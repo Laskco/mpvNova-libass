@@ -105,10 +105,19 @@ static inline bool check_capacity(RasterizerData *rst, int index, size_t delta)
     return check_capacity_grow(rst, index, delta);
 }
 
-void ass_rasterizer_done(RasterizerData *rst)
+void ass_rasterizer_shrink(RasterizerData *rst)
 {
     free(rst->linebuf[0]);
     free(rst->linebuf[1]);
+    rst->linebuf[0] = rst->linebuf[1] = NULL;
+    rst->size[0] = rst->capacity[0] = 0;
+    rst->size[1] = rst->capacity[1] = 0;
+    rst->n_first = 0;
+}
+
+void ass_rasterizer_done(RasterizerData *rst)
+{
+    ass_rasterizer_shrink(rst);
 
     ass_aligned_free(rst->tile);
 }
