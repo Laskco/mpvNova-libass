@@ -125,8 +125,7 @@ static bool render_context_init(RenderContext *state, ASS_Renderer *priv)
                                          priv->cache.shape_cache)))
         return false;
 
-    int tolerance = priv->experimental_edges >= 2 ? 4 * RASTERIZER_PRECISION :
-                    (priv->experimental_edges ? 2 * RASTERIZER_PRECISION : RASTERIZER_PRECISION);
+    int tolerance = priv->experimental_edges ? 2 * RASTERIZER_PRECISION : RASTERIZER_PRECISION;
     return ass_rasterizer_init(&priv->engine, &state->rasterizer, tolerance);
 }
 
@@ -716,13 +715,10 @@ static bool quantize_transform(double m[3][3], ASS_Vector *pos,
         qm[2][j] = ass_lrint(val);
     }
 
-    if (pos_shift) {
-        int shift = first ? pos_shift : (pos_shift > 1 ? pos_shift - 1 : 0);
-        if (shift) {
-            int32_t step = 1 << shift;
-            qr[0] = (qr[0] + (step >> 1)) & ~(step - 1);
-            qr[1] = (qr[1] + (step >> 1)) & ~(step - 1);
-        }
+    if (pos_shift && first) {
+        int32_t step = 1 << pos_shift;
+        qr[0] = (qr[0] + (step >> 1)) & ~(step - 1);
+        qr[1] = (qr[1] + (step >> 1)) & ~(step - 1);
     }
     if (first && offset) {
         offset->x = center[0] - qr[0];
@@ -1996,16 +1992,22 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
     }
 #endif
 
-    int pos_shift = render_priv->experimental_edges >= 2 ? SUBPIXEL_ORDER :
-                    (render_priv->experimental_edges ? SUBPIXEL_ORDER - 1 : 0);
-    if (pos_shift && info->drawing_text.str) {
-        const ASS_Rect *cb = &info->outline->cbox;
-        int64_t dw = (int64_t) cb->x_max - cb->x_min;
-        int64_t dh = (int64_t) cb->y_max - cb->y_min;
-        // Use finer subpixel alignment on large abutting sign/mask polygons
-        // while keeping full snapping for small moving particle drawings.
-        if (dw * fabs(tr->scale.x) > 96 * 64 || dh * fabs(tr->scale.y) > 96 * 64)
-            pos_shift = pos_shift > 1 ? pos_shift - 1 : 0;
+    int pos_shift = 0;
+    if (render_priv->experimental_edges) {
+        if (info->drawing_text.str) {
+            pos_shift = render_priv->experimental_edges >= 2 ? SUBPIXEL_ORDER : SUBPIXEL_ORDER - 1;
+            const ASS_Rect *cb = &info->outline->cbox;
+            int64_t dw = (int64_t) cb->x_max - cb->x_min;
+            int64_t dh = (int64_t) cb->y_max - cb->y_min;
+            // Use finer subpixel alignment on large abutting sign/mask polygons
+            // while keeping full snapping for small moving particle drawings.
+            if (dw * fabs(tr->scale.x) > 96 * 64 || dh * fabs(tr->scale.y) > 96 * 64)
+                pos_shift = render_priv->experimental_edges >= 2 ? 1 : 0;
+        } else {
+            // Keep text rigid at 0.5px on the leading glyph (and exact 1/8px relative
+            // on trailing glyphs via quantize_transform) to eliminate worm-wiggle.
+            pos_shift = SUBPIXEL_ORDER - 1;
+        }
     }
     BitmapHashKey key = {0};
     key.outline = info->outline;
@@ -2195,7 +2197,7 @@ static const ASS_Outline *select_outline_lod(OutlineHashValue *ov,
     if (!(max_scale > 1e-6) || !isfinite(max_scale))
         return ov->outline;
 
-    double screen_tol = edges >= 2 ? 96.0 : 64.0;
+    double screen_tol = edges >= 2 ? 48.0 : 32.0;
     double raw_tol = screen_tol / max_scale;
     if (!(raw_tol >= 8.0) || !isfinite(raw_tol))
         return ov->outline;
@@ -4522,11 +4524,10 @@ static void effective_cache_budgets(ASS_Renderer *priv, CacheStore *cache,
 #else
     if (!bitmap_max) {
 #endif
-        // Start at 96 MB at <=1080p (16 MB bitmap + 8 MB composite per lane)
-        // and double up to 192 MB as soon as evicted bitmaps actually return.
+        // Start at 128 MB at <=1080p and grow up to 192 MB if evicted bitmaps return.
         double area = (double) priv->settings.frame_width * priv->settings.frame_height;
-        double scale = FFMINMAX(area / (2.0 * DEFAULT_CACHE_FRAME_AREA),
-                                (double) DEFAULT_CACHE_MIN_SIZE / (BITMAP_CACHE_MAX_SIZE + COMPOSITE_CACHE_MAX_SIZE), 0.5);
+        double scale = FFMINMAX(area / (1.5 * DEFAULT_CACHE_FRAME_AREA),
+                                (double) DEFAULT_CACHE_MIN_SIZE / (BITMAP_CACHE_MAX_SIZE + COMPOSITE_CACHE_MAX_SIZE), 0.75);
         if (update_growth) {
             size_t returned = ass_cache_take_returned(cache->bitmap_cache) +
                               ass_cache_take_returned(cache->composite_cache) +
@@ -5505,7 +5506,7 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
             if (!certify_primary_events(priv, track, now, NULL, 0, NULL, 0))
                 goto serial;
         }
-    } else if (!expensive && active < 8 && !priv->render_threads_set &&
+    } else if (!expensive && active < 4 && !priv->render_threads_set &&
                (!pool || !pool->hot_frames)) {
         goto serial;
     }
@@ -5520,8 +5521,8 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
     }
     if (legacy)
         pool->legacy_events = true;
-    if (expensive || active >= 8)
-        pool->hot_frames = 16;
+    if (expensive || active >= 4)
+        pool->hot_frames = 48;
     else if (pool->hot_frames)
         pool->hot_frames--;
     unsigned desired_shift = pool->lane_shift;
