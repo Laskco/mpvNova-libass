@@ -4520,11 +4520,10 @@ static void effective_cache_budgets(ASS_Renderer *priv, CacheStore *cache,
 #else
     if (!bitmap_max) {
 #endif
-        // Start at 96 MB at <=1080p (16 MB bitmap + 8 MB composite per lane)
-        // and double up to 192 MB as soon as evicted bitmaps actually return.
+        // Bitmaps grow with the frame's area, so a smaller frame fits as many in less memory.
         double area = (double) priv->settings.frame_width * priv->settings.frame_height;
-        double scale = FFMINMAX(area / (2.0 * DEFAULT_CACHE_FRAME_AREA),
-                                (double) DEFAULT_CACHE_MIN_SIZE / (BITMAP_CACHE_MAX_SIZE + COMPOSITE_CACHE_MAX_SIZE), 0.5);
+        double scale = FFMINMAX(area / DEFAULT_CACHE_FRAME_AREA,
+                                (double) DEFAULT_CACHE_MIN_SIZE / (BITMAP_CACHE_MAX_SIZE + COMPOSITE_CACHE_MAX_SIZE), 1);
         if (update_growth) {
             size_t returned = ass_cache_take_returned(cache->bitmap_cache) +
                               ass_cache_take_returned(cache->composite_cache) +
