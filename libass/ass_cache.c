@@ -171,9 +171,12 @@ static void composite_destruct(void *key, void *value)
 {
     CompositeHashValue *v = value;
     CompositeHashKey *k = key;
-    ass_free_bitmap(&v->bm);
-    ass_free_bitmap(&v->bm_o);
+    if (!v->bm_shared)
+        ass_free_bitmap(&v->bm);
+    if (!v->bm_o_shared)
+        ass_free_bitmap(&v->bm_o);
     ass_free_bitmap(&v->bm_s);
+    ass_cache_dec_ref(v->base);
     const BitmapRef *bitmaps = composite_bitmaps(k);
     for (size_t i = 0; i < k->bitmap_count; i++) {
         ass_cache_dec_ref(bitmaps[i].bm);
@@ -827,20 +830,29 @@ void ass_cache_cut_stale(Cache *cache, size_t max_size, size_t warm_floor,
 
 void ass_cache_empty(Cache *cache)
 {
+    // Pin and detach every item first so destroying an item that holds a ref
+    // to another item in the same cache (e.g. border->glyph or shadow->base)
+    // can never free a sibling still awaiting traversal in cache->map.
+    for (unsigned i = 0; i < cache->buckets; i++) {
+        for (CacheItem *item = cache->map[i]; item; item = item->next) {
+            assert(item->size);
+            item->cache = NULL;
+            item->ref_count++;
+        }
+    }
     for (unsigned i = 0; i < cache->buckets; i++) {
         CacheItem *item = cache->map[i];
+        cache->map[i] = NULL;
         while (item) {
-            assert(item->size);
             CacheItem *next = item->next;
-            if (item->queue_prev)
+            if (item->queue_prev) {
+                item->queue_prev = NULL;
                 item->ref_count--;
-            if (item->ref_count)
-                item->cache = NULL;
-            else
+            }
+            if (--item->ref_count == 0)
                 destroy_item(cache->desc, item);
             item = next;
         }
-        cache->map[i] = NULL;
     }
 
     cache->n_items = 0;

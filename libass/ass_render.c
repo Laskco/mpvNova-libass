@@ -3607,13 +3607,22 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
     memset(v, 0, sizeof(*v));
 
     if (ctx->base) {
-        const CompositeHashValue *base = ctx->base;
+        CompositeHashValue *base = (CompositeHashValue *) ctx->base;
         int flags = k->filter.flags;
-        ass_copy_bitmap(&render_priv->engine, &v->bm, &base->bm);
-        ass_copy_bitmap(&render_priv->engine, &v->bm_o, &base->bm_o);
+        bool mutate_o = (flags & FILTER_FILL_IN_SHADOW) && !(flags & FILTER_FILL_IN_BORDER);
+        v->bm = base->bm;
+        v->bm_shared = true;
+        if (mutate_o) {
+            ass_copy_bitmap(&render_priv->engine, &v->bm_o, &base->bm_o);
+        } else {
+            v->bm_o = base->bm_o;
+            v->bm_o_shared = true;
+        }
+        v->base = base;
+        ass_cache_inc_ref(base);
         if (flags & FILTER_NONZERO_SHADOW) {
             if (flags & FILTER_NONZERO_BORDER) {
-                ass_copy_bitmap(&render_priv->engine, &v->bm_s, &v->bm_o);
+                ass_copy_bitmap(&render_priv->engine, &v->bm_s, &base->bm_o);
                 if ((flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW))
                     ass_fix_outline(&v->bm, &v->bm_s);
             } else {
@@ -3624,12 +3633,14 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
             ass_shift_bitmap(&v->bm_s, k->filter.shadow.x & SUBPIXEL_MASK,
                              k->filter.shadow.y & SUBPIXEL_MASK);
         }
-        if ((flags & FILTER_FILL_IN_SHADOW) && !(flags & FILTER_FILL_IN_BORDER))
+        if (mutate_o)
             ass_fix_outline(&v->bm, &v->bm_o);
         FLE_PHASE(7);
         return sizeof(CompositeHashKey) + sizeof(CompositeHashValue) +
             (k->bitmaps ? k->bitmap_count * sizeof(BitmapRef) : 0) +
-            bitmap_size(&v->bm) + bitmap_size(&v->bm_o) + bitmap_size(&v->bm_s);
+            (!v->bm_shared ? bitmap_size(&v->bm) : 0) +
+            (!v->bm_o_shared ? bitmap_size(&v->bm_o) : 0) +
+            bitmap_size(&v->bm_s);
     }
 
     ASS_Rect rect, rect_o;

@@ -30,8 +30,10 @@ typedef uint64_t ass_hashcode;
 
 // cache values
 
-typedef struct {
+typedef struct composite_hash_value {
     Bitmap bm, bm_o, bm_s;
+    struct composite_hash_value *base;
+    bool bm_shared, bm_o_shared;
 } CompositeHashValue;
 
 typedef struct {
