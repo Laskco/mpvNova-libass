@@ -1481,6 +1481,7 @@ init_render_context(RenderContext *state, ASS_Event *event)
     state->clip_drawing_outline_text.str = NULL;
     state->clip_drawing_outline_text.len = 0;
     state->clip_drawing_outline_checked = false;
+    state->trig_valid = false;
     state->detect_collisions = 1;
     state->fade = 0;
     state->drawing_scale = 0;
@@ -1515,6 +1516,7 @@ static void free_render_context(RenderContext *state)
     state->clip_drawing_outline_text.str = NULL;
     state->clip_drawing_outline_text.len = 0;
     state->clip_drawing_outline_checked = false;
+    state->trig_valid = false;
     state->text_info.length = 0;
 }
 
@@ -1689,6 +1691,13 @@ static void calc_transform_matrix(RenderContext *state,
         sx = -0.0; cx = 1.0;
         sy =  0.0; cy = 1.0;
         sz = -0.0; cz = 1.0;
+    } else if (state->trig_valid &&
+               info->frx == state->trig_frx &&
+               info->fry == state->trig_fry &&
+               info->frz == state->trig_frz) {
+        sx = state->trig_sx; cx = state->trig_cx;
+        sy = state->trig_sy; cy = state->trig_cy;
+        sz = state->trig_sz; cz = state->trig_cz;
     } else {
         double frx = ASS_PI / 180 * info->frx;
         double fry = ASS_PI / 180 * info->fry;
@@ -1697,6 +1706,13 @@ static void calc_transform_matrix(RenderContext *state,
         sx = -sin(frx); cx = cos(frx);
         sy =  sin(fry); cy = cos(fry);
         sz = -sin(frz); cz = cos(frz);
+        state->trig_frx = info->frx;
+        state->trig_fry = info->fry;
+        state->trig_frz = info->frz;
+        state->trig_sx = sx; state->trig_cx = cx;
+        state->trig_sy = sy; state->trig_cy = cy;
+        state->trig_sz = sz; state->trig_cz = cz;
+        state->trig_valid = true;
     }
 
     double fax = info->fax * info->scale_x / info->scale_y;
@@ -1850,11 +1866,16 @@ static void set_bitmap_clip(RenderContext *state, GlyphInfo *info,
 
     int pad_x = 0, pad_y = 0, align_x = 1, align_y = 1;
     double r2x = restore_blur(filter->blur_x);
-    double r2y = restore_blur(filter->blur_y);
+    double r2y = filter->blur_y == filter->blur_x ? r2x : restore_blur(filter->blur_y);
     if (r2x > 0.001 || r2y > 0.001) {
         int blur_mode = r->experimental_edges;
         ass_gaussian_blur_bounds(r2x, blur_mode, &pad_x, &align_x);
-        ass_gaussian_blur_bounds(r2y, blur_mode, &pad_y, &align_y);
+        if (r2y == r2x) {
+            pad_y = pad_x;
+            align_y = align_x;
+        } else {
+            ass_gaussian_blur_bounds(r2y, blur_mode, &pad_y, &align_y);
+        }
     }
     pad_x += info->be + 6;
     pad_y += info->be + 6;
@@ -1896,6 +1917,84 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
 
     if (info->effect_type == EF_KARAOKE_KF)
         ass_outline_update_min_transformed_x(&info->outline->outline[0], m, leftmost_x);
+
+#ifndef ASS_DISABLE_CLIP_CULLING
+    // Exact off-screen glyph culling for 2D affine positioned glyphs when
+    // dropping the glyph cannot alter a multi-glyph composite's blur origin.
+    if (!state->detect_collisions &&
+        state->evt_type == EVENT_POSITIONED &&
+        info->border_style == 1 &&
+        info->effect_type != EF_KARAOKE_KF &&
+        info->be <= 16 &&
+        m[2][0] == 0.0 && m[2][1] == 0.0 && m[2][2] > 0.0 &&
+        render_priv->settings.frame_width > 0 &&
+        render_priv->settings.frame_height > 0) {
+        bool single_glyph = state->text_info.length == 1 && !state->text_info.glyphs[0].next;
+        bool no_filter = !filter->blur_x && !filter->blur_y && !filter->be;
+        bool border_ok = !(flags & FILTER_NONZERO_BORDER) ||
+                         (tr->scale.x != 0.0 && tr->scale.y != 0.0 &&
+                          render_priv->par_scale_x != 0.0);
+        if ((single_glyph || no_filter) && border_ok) {
+            double r2x = restore_blur(filter->blur_x);
+            double r2y = filter->blur_y == filter->blur_x ? r2x : restore_blur(filter->blur_y);
+            if (isfinite(r2x) && isfinite(r2y) && r2x <= 65536.0 && r2y <= 65536.0) {
+                int blur_pad_x = 0, blur_pad_y = 0, dummy_align;
+                if (r2x > 0.001 || r2y > 0.001) {
+                    int blur_mode = render_priv->experimental_edges;
+                    if (r2x > 0.001)
+                        ass_gaussian_blur_bounds(r2x, blur_mode, &blur_pad_x, &dummy_align);
+                    if (r2y == r2x)
+                        blur_pad_y = blur_pad_x;
+                    else if (r2y > 0.001)
+                        ass_gaussian_blur_bounds(r2y, blur_mode, &blur_pad_y, &dummy_align);
+                }
+                double bord_x = 0.0, bord_y = 0.0;
+                if (flags & FILTER_NONZERO_BORDER) {
+                    bord_x = 160.0 * state->border_scale_x * fabs(info->border_x) /
+                             fabs(tr->scale.x) / fabs(render_priv->par_scale_x);
+                    bord_y = 160.0 * state->border_scale_y * fabs(info->border_y) /
+                             fabs(tr->scale.y);
+                }
+                const ASS_Rect *cb = &info->outline->cbox;
+                double cx = (cb->x_min + cb->x_max) * 0.5;
+                double cy = (cb->y_min + cb->y_max) * 0.5;
+                double hx = (cb->x_max - cb->x_min) * 0.5 + 64.0 + bord_x;
+                double hy = (cb->y_max - cb->y_min) * 0.5 + 64.0 + bord_y;
+                double inv_z = 1.0 / (64.0 * m[2][2]);
+                double tx = (m[0][0] * cx + m[0][1] * cy + m[0][2]) * inv_z;
+                double ty = (m[1][0] * cx + m[1][1] * cy + m[1][2]) * inv_z;
+                double rx = (fabs(m[0][0]) * hx + fabs(m[0][1]) * hy) * inv_z;
+                double ry = (fabs(m[1][0]) * hx + fabs(m[1][1]) * hy) * inv_z;
+                double pad_x = 8.0 + info->be + blur_pad_x +
+                               (llabs((int64_t) filter->shadow.x) + 63) / 64.0;
+                double pad_y = 8.0 + info->be + blur_pad_y +
+                               (llabs((int64_t) filter->shadow.y) + 63) / 64.0;
+                if (isfinite(tx) && isfinite(ty) && isfinite(rx) && isfinite(ry)) {
+                    double vis_x0 = 0.0;
+                    double vis_y0 = 0.0;
+                    double vis_x1 = render_priv->settings.frame_width;
+                    double vis_y1 = render_priv->settings.frame_height;
+                    if (!state->clip_mode) {
+                        vis_x0 = FFMAX(vis_x0, (double) state->clip_x0);
+                        vis_y0 = FFMAX(vis_y0, (double) state->clip_y0);
+                        vis_x1 = FFMIN(vis_x1, (double) state->clip_x1);
+                        vis_y1 = FFMIN(vis_y1, (double) state->clip_y1);
+                    }
+                    double vx0, vy0, vx1, vy1;
+                    if (get_vector_clip_bounds(state, &vx0, &vy0, &vx1, &vy1)) {
+                        vis_x0 = FFMAX(vis_x0, floor(vx0));
+                        vis_y0 = FFMAX(vis_y0, floor(vy0));
+                        vis_x1 = FFMIN(vis_x1, ceil(vx1));
+                        vis_y1 = FFMIN(vis_y1, ceil(vy1));
+                    }
+                    if (tx + rx + pad_x < vis_x0 || tx - rx - pad_x > vis_x1 ||
+                        ty + ry + pad_y < vis_y0 || ty - ry - pad_y > vis_y1)
+                        return;
+                }
+            }
+        }
+    }
+#endif
 
     int pos_shift = render_priv->experimental_edges >= 2 ? SUBPIXEL_ORDER :
                     (render_priv->experimental_edges ? SUBPIXEL_ORDER - 1 : 0);
@@ -2686,10 +2785,8 @@ static bool parse_events(RenderContext *state, ASS_Event *event)
         unsigned code = 0;
         while (*p) {
             if (*p == '{') {
-                q = p + 1;
-                while (*q && *q != '}')
-                    q++;
-                if (*q == '}') {
+                q = strchr(p + 1, '}');
+                if (q) {
                     p = ass_parse_tags(state, p, q, 1., false);
                     assert(*p == '}');
                     p++;
@@ -2697,18 +2794,22 @@ static bool parse_events(RenderContext *state, ASS_Event *event)
                 }
             }
             if (state->drawing_scale) {
-                q = p;
-                if (*p == '{')
-                    q++;
-                while ((*q != '{') && (*q != 0))
-                    q++;
+                q = strchr(*p == '{' ? p + 1 : p, '{');
+                if (!q)
+                    q = p + strlen(p);
                 drawing_text.str = p;
                 drawing_text.len = q - p;
                 code = 0xfffc; // object replacement character
                 p = q;
                 break;
             } else {
-                code = ass_get_next_char(state, &p);
+                unsigned char ch = (unsigned char) *p;
+                if (ch < 0x80 && ch != '\\' && ch != '\t') {
+                    code = ch;
+                    p++;
+                } else {
+                    code = ass_get_next_char(state, &p);
+                }
                 break;
             }
         }
@@ -2784,9 +2885,11 @@ static bool parse_events(RenderContext *state, ASS_Event *event)
         info->scale_fix = 1;
 
         if (!drawing_text.str) {
-            info->hspacing_scaled = double_to_d6(info->hspacing *
-                    state->screen_scale_x / render_priv->par_scale_x *
-                    info->scale_x);
+            if (info->hspacing != 0.0) {
+                info->hspacing_scaled = double_to_d6(info->hspacing *
+                        state->screen_scale_x / render_priv->par_scale_x *
+                        info->scale_x);
+            }
             fix_glyph_scaling(render_priv, info);
         }
 
@@ -3134,14 +3237,18 @@ static void set_composite_viewport(RenderContext *state, CombinedBitmapInfo *inf
     int px = 0, py = 0, ax = 1, ay = 1;
     if (info->filter.blur_x || info->filter.blur_y) {
         r2x = restore_blur(info->filter.blur_x);
-        r2y = restore_blur(info->filter.blur_y);
+        r2y = info->filter.blur_y == info->filter.blur_x ? r2x : restore_blur(info->filter.blur_y);
         if (!isfinite(r2x) || !isfinite(r2y) || r2x > 65536 || r2y > 65536)
             return;
         int blur_mode = renderer->experimental_edges;
         if (info->filter.blur_x)
             ass_gaussian_blur_bounds(r2x, blur_mode, &px, &ax);
-        if (info->filter.blur_y)
+        if (info->filter.blur_y == info->filter.blur_x) {
+            py = px;
+            ay = ax;
+        } else if (info->filter.blur_y) {
             ass_gaussian_blur_bounds(r2y, blur_mode, &py, &ay);
+        }
     }
     int64_t pad_x = px + info->filter.be + 4 + (llabs((int64_t)info->filter.shadow.x) + 63) / 64;
     int64_t pad_y = py + info->filter.be + 4 + (llabs((int64_t)info->filter.shadow.y) + 63) / 64;
@@ -3307,8 +3414,14 @@ static void render_and_combine_glyphs(RenderContext *state,
                     double blur_radius_scale = 2 / sqrt(log(256));
                     double blur_scale_x = state->blur_scale_x * blur_radius_scale;
                     double blur_scale_y = state->blur_scale_y * blur_radius_scale;
-                    filter->blur_x = quantize_blur(info->blur * blur_scale_x, &shadow_mask_x);
-                    filter->blur_y = quantize_blur(info->blur * blur_scale_y, &shadow_mask_y);
+                    if (blur_scale_x == blur_scale_y) {
+                        filter->blur_x = filter->blur_y =
+                            quantize_blur(info->blur * blur_scale_x, &shadow_mask_x);
+                        shadow_mask_y = shadow_mask_x;
+                    } else {
+                        filter->blur_x = quantize_blur(info->blur * blur_scale_x, &shadow_mask_x);
+                        filter->blur_y = quantize_blur(info->blur * blur_scale_y, &shadow_mask_y);
+                    }
                 }
                 if (flags & FILTER_NONZERO_SHADOW) {
                     int32_t x = double_to_d6(info->shadow_x * state->border_scale_x);
@@ -3702,7 +3815,7 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
     int bord = ass_be_padding(k->filter.be);
     int flags = k->filter.flags;
     double r2x = restore_blur(k->filter.blur_x);
-    double r2y = restore_blur(k->filter.blur_y);
+    double r2y = k->filter.blur_y == k->filter.blur_x ? r2x : restore_blur(k->filter.blur_y);
     bool gaussian = r2x > 0.001 || r2y > 0.001;
     bool blur_fill = !(flags & FILTER_NONZERO_BORDER) || (flags & FILTER_BORDER_STYLE_3);
     bool fill_blurred = false, outline_blurred = false;
@@ -4234,37 +4347,41 @@ static bool event_has_timed_hint(const ASS_Event *event, size_t *text_len_out)
     }
     const char *p = event->Text;
     const char *start = p;
-    bool in_tags = false;
     while (*p) {
-        char c = *p++;
-        if (c == '{') {
-            in_tags = true;
-        } else if (c == '}') {
-            in_tags = false;
-        } else if (in_tags && c == '\\') {
-            while (*p == ' ' || *p == '\t')
-                p++;
-            switch (*p) {
-            case 't':
-                if (p[1] == '(')
+        const char *open = strchr(p, '{');
+        if (!open) {
+            *text_len_out = (size_t) (p - start) + strlen(p);
+            return false;
+        }
+        p = open + 1;
+        while (*p && *p != '}') {
+            if (*p++ == '\\') {
+                while (*p == ' ' || *p == '\t')
+                    p++;
+                switch (*p) {
+                case 't':
+                    if (p[1] == '(')
+                        return true;
+                    break;
+                case 'm':
+                    if (p[1] == 'o' && p[2] == 'v' && p[3] == 'e' && p[4] == '(')
+                        return true;
+                    break;
+                case 'f':
+                    if (p[1] == 'a' && p[2] == 'd' &&
+                        (p[3] == '(' || (p[3] == 'e' && p[4] == '(')))
+                        return true;
+                    break;
+                case 'k':
+                case 'K':
                     return true;
-                break;
-            case 'm':
-                if (p[1] == 'o' && p[2] == 'v' && p[3] == 'e' && p[4] == '(')
-                    return true;
-                break;
-            case 'f':
-                if (p[1] == 'a' && p[2] == 'd' &&
-                    (p[3] == '(' || (p[3] == 'e' && p[4] == '(')))
-                    return true;
-                break;
-            case 'k':
-            case 'K':
-                return true;
-            default:
-                break;
+                default:
+                    break;
+                }
             }
         }
+        if (*p == '}')
+            p++;
     }
     *text_len_out = (size_t) (p - start);
     return false;

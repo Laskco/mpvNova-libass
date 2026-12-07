@@ -1170,10 +1170,47 @@ void ass_outline_update_min_transformed_x(const ASS_Outline *outline,
  */
 void ass_outline_update_cbox(const ASS_Outline *outline, ASS_Rect *cbox)
 {
-    for (size_t i = 0; i < outline->n_points; i++)
-        rectangle_update(cbox,
-                         outline->points[i].x, outline->points[i].y,
-                         outline->points[i].x, outline->points[i].y);
+    size_t n = outline->n_points;
+    if (!n)
+        return;
+    const ASS_Vector *pt = outline->points;
+    size_t i = 0;
+#if defined(__ARM_NEON)
+    if (n >= 4) {
+        int32x4_t xmin = vdupq_n_s32(cbox->x_min);
+        int32x4_t xmax = vdupq_n_s32(cbox->x_max);
+        int32x4_t ymin = vdupq_n_s32(cbox->y_min);
+        int32x4_t ymax = vdupq_n_s32(cbox->y_max);
+        for (; i + 4 <= n; i += 4) {
+            int32x4x2_t p = vld2q_s32((const int32_t *) (pt + i));
+            xmin = vminq_s32(xmin, p.val[0]);
+            xmax = vmaxq_s32(xmax, p.val[0]);
+            ymin = vminq_s32(ymin, p.val[1]);
+            ymax = vmaxq_s32(ymax, p.val[1]);
+        }
+#if defined(__aarch64__)
+        cbox->x_min = vminvq_s32(xmin);
+        cbox->x_max = vmaxvq_s32(xmax);
+        cbox->y_min = vminvq_s32(ymin);
+        cbox->y_max = vmaxvq_s32(ymax);
+#else
+        int32x2_t xmn = vmin_s32(vget_low_s32(xmin), vget_high_s32(xmin));
+        int32x2_t xmx = vmax_s32(vget_low_s32(xmax), vget_high_s32(xmax));
+        int32x2_t ymn = vmin_s32(vget_low_s32(ymin), vget_high_s32(ymin));
+        int32x2_t ymx = vmax_s32(vget_low_s32(ymax), vget_high_s32(ymax));
+        xmn = vpmin_s32(xmn, xmn);
+        xmx = vpmax_s32(xmx, xmx);
+        ymn = vpmin_s32(ymn, ymn);
+        ymx = vpmax_s32(ymx, ymx);
+        cbox->x_min = vget_lane_s32(xmn, 0);
+        cbox->x_max = vget_lane_s32(xmx, 0);
+        cbox->y_min = vget_lane_s32(ymn, 0);
+        cbox->y_max = vget_lane_s32(ymx, 0);
+#endif
+    }
+#endif
+    for (; i < n; i++)
+        rectangle_update(cbox, pt[i].x, pt[i].y, pt[i].x, pt[i].y);
 }
 
 

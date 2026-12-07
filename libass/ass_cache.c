@@ -45,8 +45,44 @@ static inline ass_hashcode ass_hash_buf(const void *buf, size_t len, ass_hashcod
 
 // type-specific functions
 // create hash/compare functions for bitmap, outline and composite cache
+#define ASS_POD_KEY_HASH
 #define CREATE_HASH_FUNCTIONS
 #include "ass_cache_template.h"
+#undef ASS_POD_KEY_HASH
+
+_Static_assert(offsetof(BitmapHashKey, clip_align) + sizeof(((BitmapHashKey *) 0)->clip_align) ==
+               sizeof(OutlineHashValue *) + 6 * sizeof(ASS_Vector) + sizeof(int),
+               "BitmapHashKey must have no interior padding");
+_Static_assert(offsetof(BorderHashKey, border) + sizeof(((BorderHashKey *) 0)->border) ==
+               sizeof(OutlineHashValue *) + 2 * sizeof(int) + sizeof(ASS_Vector),
+               "BorderHashKey must have no interior padding");
+_Static_assert(sizeof(FilterDesc) == 4 * sizeof(int) + sizeof(ASS_Vector),
+               "FilterDesc must have no padding");
+_Static_assert(sizeof(BitmapRef) == 2 * sizeof(Bitmap *) + 2 * sizeof(ASS_Vector),
+               "BitmapRef must have no padding");
+
+static ass_hashcode bitmap_hash(void *buf, ass_hashcode hval)
+{
+    return ass_hash_buf(buf, offsetof(BitmapHashKey, clip_align) +
+                        sizeof(((BitmapHashKey *) 0)->clip_align), hval);
+}
+
+static ass_hashcode border_hash(void *buf, ass_hashcode hval)
+{
+    return ass_hash_buf(buf, offsetof(BorderHashKey, border) +
+                        sizeof(((BorderHashKey *) 0)->border), hval);
+}
+
+static ass_hashcode filter_hash(void *buf, ass_hashcode hval)
+{
+    return ass_hash_buf(buf, sizeof(FilterDesc), hval);
+}
+
+static ass_hashcode bitmap_ref_hash(void *buf, ass_hashcode hval)
+{
+    return ass_hash_buf(buf, sizeof(BitmapRef), hval);
+}
+
 #define CREATE_COMPARISON_FUNCTIONS
 #include "ass_cache_template.h"
 

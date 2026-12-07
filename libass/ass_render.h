@@ -248,6 +248,9 @@ struct render_context {
     int justify;                // justify instructions
     double frx, fry, frz;
     double fax, fay;            // text shearing
+    bool trig_valid;
+    double trig_frx, trig_fry, trig_frz;
+    double trig_sx, trig_cx, trig_sy, trig_cy, trig_sz, trig_cz;
     double pos_x, pos_y;        // position
     double org_x, org_y;        // origin
     double scale_x, scale_y;

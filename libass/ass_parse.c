@@ -23,6 +23,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include "ass_library.h"
 #include "ass_render.h"
@@ -412,7 +415,30 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 // to the end of the argument string into a single argument.
 
                 char *r = q;
-                while (*r != ',' && *r != '\\' && *r != ')' && r != end)
+#if defined(__ARM_NEON)
+                if (end - r >= 16) {
+                    uint8x16_t v_comma = vdupq_n_u8(',');
+                    uint8x16_t v_bslash = vdupq_n_u8('\\');
+                    uint8x16_t v_rparen = vdupq_n_u8(')');
+                    while (end - r >= 16) {
+                        uint8x16_t v = vld1q_u8((const uint8_t *) r);
+                        uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(v, v_comma),
+                                                         vceqq_u8(v, v_bslash)),
+                                                vceqq_u8(v, v_rparen));
+#if defined(__aarch64__)
+                        if (vmaxvq_u32(vreinterpretq_u32_u8(m)) != 0)
+                            break;
+#else
+                        uint32x4_t mu = vreinterpretq_u32_u8(m);
+                        uint32x2_t mo = vorr_u32(vget_low_u32(mu), vget_high_u32(mu));
+                        if ((vget_lane_u32(mo, 0) | vget_lane_u32(mo, 1)) != 0)
+                            break;
+#endif
+                        r += 16;
+                    }
+                }
+#endif
+                while (r != end && *r != ',' && *r != '\\' && *r != ')')
                     ++r;
 
                 if (*r == ',') {

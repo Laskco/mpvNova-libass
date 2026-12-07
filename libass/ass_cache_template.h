@@ -59,6 +59,7 @@ END(ASS_FontDesc)
 
 // describes an outline bitmap
 // outline is refed when inserted and unrefed when dropped
+#ifndef ASS_POD_KEY_HASH
 START(bitmap, bitmap_hash_key)
     GENERIC(OutlineHashValue *, outline)
     // quantized transform matrix
@@ -71,6 +72,7 @@ START(bitmap, bitmap_hash_key)
     VECTOR(clip_max)
     GENERIC(int, clip_align)
 END(BitmapHashKey)
+#endif
 
 // font is refed when inserted and unrefed when dropped
 START(face_size_metrics, face_size_metrics_hash_key)
@@ -127,6 +129,7 @@ END(DrawingHashKey)
 
 // describes an offset outline
 // outline is refed when inserted and unrefed when dropped
+#ifndef ASS_POD_KEY_HASH
 START(border, border_hash_key)
     GENERIC(OutlineHashValue *, outline)
     // outline is scaled by 2^scale_ord_x|y before stroking
@@ -153,6 +156,7 @@ START(bitmap_ref, bitmap_ref_key)
     VECTOR(pos)
     VECTOR(pos_o)
 END(BitmapRef)
+#endif
 
 // describes a rendered event; look is the renderer's look_generation
 // on call to ass_cache_get(), effect and text are non-owning views
