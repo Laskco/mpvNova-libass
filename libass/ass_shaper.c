@@ -132,7 +132,7 @@ static bool check_codepoint_allocations(ASS_Shaper *shaper, size_t new_size)
     if (new_size > shaper->n_codepoints) {
         if (!ASS_REALLOC_ARRAY(shaper->ctypes, new_size) ||
 #ifdef USE_FRIBIDI_EX_API
-            (shaper->bidi_brackets && !ASS_REALLOC_ARRAY(shaper->btypes, new_size)) ||
+            !ASS_REALLOC_ARRAY(shaper->btypes, new_size) ||
 #endif
             !ASS_REALLOC_ARRAY(shaper->emblevels, new_size) ||
             !ASS_REALLOC_ARRAY(shaper->cmap, new_size))
