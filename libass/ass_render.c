@@ -714,7 +714,7 @@ static bool quantize_transform(double m[3][3], ASS_Vector *pos,
         qm[2][j] = ass_lrint(val);
     }
 
-    if (pos_shift && first) {
+    if (pos_shift) {
         int32_t step = 1 << pos_shift;
         qr[0] = (qr[0] + (step >> 1)) & ~(step - 1);
         qr[1] = (qr[1] + (step >> 1)) & ~(step - 1);
@@ -2004,7 +2004,12 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
         return;
 
     set_bitmap_clip(state, info, *pos, &key, filter);
+    int raster_tol = pos_shift ?
+        (render_priv->experimental_edges >= 2 ? 4 * RASTERIZER_PRECISION : 2 * RASTERIZER_PRECISION) :
+        RASTERIZER_PRECISION;
+    state->rasterizer.outline_error = raster_tol;
     info->bm = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
+    state->rasterizer.outline_error = RASTERIZER_PRECISION;
     if (!info->bm || !info->bm->buffer)
         info->bm = NULL;
 
@@ -2129,7 +2134,9 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
         return;
 
     set_bitmap_clip(state, info, *pos_o, &key, filter);
+    state->rasterizer.outline_error = raster_tol;
     info->bm_o = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
+    state->rasterizer.outline_error = RASTERIZER_PRECISION;
     if (!info->bm_o || !info->bm_o->buffer) {
         info->bm_o = NULL;
         *pos_o = *pos;
@@ -4513,10 +4520,11 @@ static void effective_cache_budgets(ASS_Renderer *priv, CacheStore *cache,
 #else
     if (!bitmap_max) {
 #endif
-        // Bitmaps grow with the frame's area, so a smaller frame fits as many in less memory.
+        // Start at 96 MB at <=1080p (16 MB bitmap + 8 MB composite per lane)
+        // and double up to 192 MB as soon as evicted bitmaps actually return.
         double area = (double) priv->settings.frame_width * priv->settings.frame_height;
-        double scale = FFMINMAX(area / DEFAULT_CACHE_FRAME_AREA,
-                                (double) DEFAULT_CACHE_MIN_SIZE / (BITMAP_CACHE_MAX_SIZE + COMPOSITE_CACHE_MAX_SIZE), 1);
+        double scale = FFMINMAX(area / (2.0 * DEFAULT_CACHE_FRAME_AREA),
+                                (double) DEFAULT_CACHE_MIN_SIZE / (BITMAP_CACHE_MAX_SIZE + COMPOSITE_CACHE_MAX_SIZE), 0.5);
         if (update_growth) {
             size_t returned = ass_cache_take_returned(cache->bitmap_cache) +
                               ass_cache_take_returned(cache->composite_cache) +
