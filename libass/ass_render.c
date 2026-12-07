@@ -716,10 +716,13 @@ static bool quantize_transform(double m[3][3], ASS_Vector *pos,
         qm[2][j] = ass_lrint(val);
     }
 
-    if (pos_shift && first) {
-        int32_t step = 1 << pos_shift;
-        qr[0] = (qr[0] + (step >> 1)) & ~(step - 1);
-        qr[1] = (qr[1] + (step >> 1)) & ~(step - 1);
+    if (pos_shift) {
+        int shift = first ? pos_shift : (pos_shift > 1 ? pos_shift - 1 : 0);
+        if (shift) {
+            int32_t step = 1 << shift;
+            qr[0] = (qr[0] + (step >> 1)) & ~(step - 1);
+            qr[1] = (qr[1] + (step >> 1)) & ~(step - 1);
+        }
     }
     if (first && offset) {
         offset->x = center[0] - qr[0];
@@ -1900,10 +1903,10 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
         const ASS_Rect *cb = &info->outline->cbox;
         int64_t dw = (int64_t) cb->x_max - cb->x_min;
         int64_t dh = (int64_t) cb->y_max - cb->y_min;
-        // Preserve exact subpixel alignment on large abutting sign/mask polygons
-        // while keeping subpixel snapping for small moving particle drawings.
+        // Use finer subpixel alignment on large abutting sign/mask polygons
+        // while keeping full snapping for small moving particle drawings.
         if (dw * fabs(tr->scale.x) > 96 * 64 || dh * fabs(tr->scale.y) > 96 * 64)
-            pos_shift = 0;
+            pos_shift = pos_shift > 1 ? pos_shift - 1 : 0;
     }
     BitmapHashKey key = {0};
     key.outline = info->outline;
@@ -3514,10 +3517,10 @@ static bool alloc_composite_scratch(ASS_Renderer *render_priv, Bitmap *bm,
     if (stride > (INT_MAX - align) / (size_t) height)
         return false;
     size_t bytes = stride * (size_t) height + align;
-    size_t scratch_limit = 4 * 1024 * 1024;
+    size_t scratch_limit = 8 * 1024 * 1024;
 #ifdef ASS_EVENT_THREADS
     if (render_priv->is_event_worker)
-        scratch_limit = 2 * 1024 * 1024;
+        scratch_limit = 4 * 1024 * 1024;
 #endif
     if (bytes > scratch_limit)
         return false;
@@ -4346,10 +4349,10 @@ static void effective_cache_budgets(ASS_Renderer *priv, CacheStore *cache,
 #else
     if (!bitmap_max) {
 #endif
-        // Start at a compact working-set budget (48 MB at <=1080p, up to 96 MB at 4K)
-        // and double automatically up to 192 MB only when evicted bitmaps actually return.
+        // Start at 96 MB at <=1080p (16 MB bitmap + 8 MB composite per lane)
+        // and double up to 192 MB as soon as evicted bitmaps actually return.
         double area = (double) priv->settings.frame_width * priv->settings.frame_height;
-        double scale = FFMINMAX(area / (4.0 * DEFAULT_CACHE_FRAME_AREA),
+        double scale = FFMINMAX(area / (2.0 * DEFAULT_CACHE_FRAME_AREA),
                                 (double) DEFAULT_CACHE_MIN_SIZE / (BITMAP_CACHE_MAX_SIZE + COMPOSITE_CACHE_MAX_SIZE), 0.5);
         if (update_growth) {
             size_t returned = ass_cache_take_returned(cache->bitmap_cache) +
