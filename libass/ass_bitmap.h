@@ -48,6 +48,14 @@ typedef struct {
 bool ass_alloc_bitmap(const BitmapEngine *engine, Bitmap *bm, int32_t w, int32_t h, bool zero);
 bool ass_realloc_bitmap(const BitmapEngine *engine, Bitmap *bm, int32_t w, int32_t h);
 bool ass_copy_bitmap(const BitmapEngine *engine, Bitmap *dst, const Bitmap *src);
+bool ass_copy_and_shift_bitmap(const BitmapEngine *engine, Bitmap *dst,
+                               const Bitmap *src, int shift_x, int shift_y);
+void ass_imul_bitmaps_copy(uint8_t *restrict dst, ptrdiff_t dst_stride,
+                           const uint8_t *restrict src1, ptrdiff_t src1_stride,
+                           const uint8_t *restrict src2, ptrdiff_t src2_stride,
+                           size_t width, size_t height);
+bool ass_be_blur_padded_pipeline(ASS_Renderer *renderer, Bitmap *dst,
+                                 const Bitmap *src, int passes);
 void ass_free_bitmap(Bitmap *bm);
 
 struct render_context;

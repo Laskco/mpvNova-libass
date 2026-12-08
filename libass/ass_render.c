@@ -1041,6 +1041,8 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
 
     // Iterate through bitmaps and blend/clip them
     for (ASS_Image *cur = head; cur; cur = cur->next) {
+        if (!cur->w || !cur->h)
+            continue;
         int left, top, right, bottom, w, h;
         int ax, ay, aw, ah, as;
         int bx, by, bw, bh, bs;
@@ -1089,11 +1091,30 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
             if (!nbuffer)
                 break;
 
-            // Blend together
-            memcpy(nbuffer, abuffer, ((ah - 1) * as) + aw);
-            render_priv->engine.imul_bitmaps(nbuffer + atop * as + aleft, as,
-                                             bbuffer + btop * bs + bleft, bs,
-                                             w, h);
+            // Blend together without double-writing the masked overlap
+            if (atop > 0)
+                memcpy(nbuffer, abuffer, (size_t) atop * as);
+            if (atop + h < ah) {
+                size_t bot_off = (size_t) (atop + h) * as;
+                memcpy(nbuffer + bot_off, abuffer + bot_off,
+                       (size_t) (ah - atop - h - 1) * as + aw);
+            }
+            if (aleft > 0 || aleft + w < aw) {
+                int right_x = aleft + w;
+                int right_w = aw - right_x;
+                for (int ry = atop; ry < atop + h; ry++) {
+                    size_t row_off = (size_t) ry * as;
+                    if (aleft > 0)
+                        memcpy(nbuffer + row_off, abuffer + row_off, aleft);
+                    if (right_w > 0)
+                        memcpy(nbuffer + row_off + right_x,
+                               abuffer + row_off + right_x, right_w);
+                }
+            }
+            ass_imul_bitmaps_copy(nbuffer + (ptrdiff_t) atop * as + aleft, as,
+                                  abuffer + (ptrdiff_t) atop * as + aleft, as,
+                                  bbuffer + (ptrdiff_t) btop * bs + bleft, bs,
+                                  w, h);
         } else {
             // Regular clip
             if (ax + aw < bx || ay + ah < by || ax > bx + bw ||
@@ -3715,7 +3736,8 @@ static bool alloc_composite_bitmap(const BitmapEngine *engine, Bitmap *bm,
 }
 
 static void add_composite_bitmap(const BitmapEngine *engine, Bitmap *dst,
-                                  const Bitmap *src, ASS_Vector pos)
+                                  const Bitmap *src, ASS_Vector pos,
+                                  bool *dst_empty)
 {
     if (!src)
         return;
@@ -3725,9 +3747,16 @@ static void add_composite_bitmap(const BitmapEngine *engine, Bitmap *dst,
     int y0 = FFMINMAX(-y, 0, src->h), y1 = FFMINMAX(dst->h - y, 0, src->h);
     if (x1 <= x0 || y1 <= y0)
         return;
-    engine->add_bitmaps(dst->buffer + (y + y0) * dst->stride + (x + x0), dst->stride,
-                        src->buffer + (ptrdiff_t) y0 * src->stride + x0, src->stride,
-                        x1 - x0, y1 - y0);
+    int cw = x1 - x0, ch = y1 - y0;
+    uint8_t *d = dst->buffer + (y + y0) * dst->stride + (x + x0);
+    const uint8_t *s = src->buffer + (ptrdiff_t) y0 * src->stride + x0;
+    if (*dst_empty) {
+        for (int row = 0; row < ch; row++)
+            memcpy(d + (ptrdiff_t) row * dst->stride, s + (ptrdiff_t) row * src->stride, (size_t) cw);
+        *dst_empty = false;
+        return;
+    }
+    engine->add_bitmaps(d, dst->stride, s, src->stride, cw, ch);
 }
 
 static bool try_cropped_single_blur(ASS_Renderer *render_priv, Bitmap *dst,
@@ -3799,11 +3828,15 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
         if (flags & FILTER_NONZERO_SHADOW) {
             int sx = k->filter.shadow.x & SUBPIXEL_MASK;
             int sy = k->filter.shadow.y & SUBPIXEL_MASK;
+            bool shifted = false;
             if (flags & FILTER_NONZERO_BORDER) {
                 bool fix_s = (flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW);
                 if (!sx && !sy && !fix_s) {
                     v->bm_s = base->bm_o;
                     v->bm_s_shared = true;
+                } else if (!fix_s && (sx || sy)) {
+                    ass_copy_and_shift_bitmap(&render_priv->engine, &v->bm_s, &base->bm_o, sx, sy);
+                    shifted = true;
                 } else {
                     ass_copy_bitmap(&render_priv->engine, &v->bm_s, &base->bm_o);
                     if (fix_s)
@@ -3813,11 +3846,12 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
                 v->bm_s = v->bm;
                 v->bm_s_shared = true;
             } else {
-                ass_copy_bitmap(&render_priv->engine, &v->bm_s, &v->bm);
+                ass_copy_and_shift_bitmap(&render_priv->engine, &v->bm_s, &v->bm, sx, sy);
+                shifted = true;
             }
             v->bm_s.left += k->filter.shadow.x >> 6;
             v->bm_s.top  += k->filter.shadow.y >> 6;
-            if (sx || sy)
+            if (!shifted && (sx || sy))
                 ass_shift_bitmap(&v->bm_s, sx, sy);
         }
         if (mutate_o)
@@ -3880,22 +3914,25 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
         if (!fill_blurred) {
             Bitmap scratch = {0};
             if (alloc_composite_scratch(render_priv, &scratch, rect, bord, k)) {
+                bool empty = true;
                 for (int i = 0; i < k->bitmap_count; i++)
                     add_composite_bitmap(&render_priv->engine, &scratch,
-                                         bitmaps[i].bm, bitmaps[i].pos);
+                                         bitmaps[i].bm, bitmaps[i].pos, &empty);
                 fill_blurred = ass_gaussian_blur(render_priv, &v->bm, &scratch, r2x, r2y);
                 if (!fill_blurred)
                     ass_copy_bitmap(&render_priv->engine, &v->bm, &scratch);
             } else if (alloc_composite_bitmap(&render_priv->engine, &v->bm, rect, bord, k)) {
+                bool empty = true;
                 for (int i = 0; i < k->bitmap_count; i++)
                     add_composite_bitmap(&render_priv->engine, &v->bm,
-                                         bitmaps[i].bm, bitmaps[i].pos);
+                                         bitmaps[i].bm, bitmaps[i].pos, &empty);
             }
         }
     } else if (n_bm && alloc_composite_bitmap(&render_priv->engine, &v->bm, rect, bord, k)) {
+        bool empty = true;
         for (int i = 0; i < k->bitmap_count; i++)
             add_composite_bitmap(&render_priv->engine, &v->bm,
-                                  bitmaps[i].bm, bitmaps[i].pos);
+                                  bitmaps[i].bm, bitmaps[i].pos, &empty);
     }
     if (!bord && n_bm_o == 1 && !k->viewport_align) {
         if (gaussian)
@@ -3920,22 +3957,25 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
         if (!outline_blurred) {
             Bitmap scratch = {0};
             if (alloc_composite_scratch(render_priv, &scratch, rect_o, bord, k)) {
+                bool empty = true;
                 for (int i = 0; i < k->bitmap_count; i++)
                     add_composite_bitmap(&render_priv->engine, &scratch,
-                                         bitmaps[i].bm_o, bitmaps[i].pos_o);
+                                         bitmaps[i].bm_o, bitmaps[i].pos_o, &empty);
                 outline_blurred = ass_gaussian_blur(render_priv, &v->bm_o, &scratch, r2x, r2y);
                 if (!outline_blurred)
                     ass_copy_bitmap(&render_priv->engine, &v->bm_o, &scratch);
             } else if (alloc_composite_bitmap(&render_priv->engine, &v->bm_o, rect_o, bord, k)) {
+                bool empty = true;
                 for (int i = 0; i < k->bitmap_count; i++)
                     add_composite_bitmap(&render_priv->engine, &v->bm_o,
-                                         bitmaps[i].bm_o, bitmaps[i].pos_o);
+                                         bitmaps[i].bm_o, bitmaps[i].pos_o, &empty);
             }
         }
     } else if (n_bm_o && alloc_composite_bitmap(&render_priv->engine, &v->bm_o, rect_o, bord, k)) {
+        bool empty = true;
         for (int i = 0; i < k->bitmap_count; i++)
             add_composite_bitmap(&render_priv->engine, &v->bm_o,
-                                  bitmaps[i].bm_o, bitmaps[i].pos_o);
+                                  bitmaps[i].bm_o, bitmaps[i].pos_o, &empty);
     }
 
     if (blur_fill && !v->bm_shared)
@@ -3951,6 +3991,7 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
     if (flags & FILTER_NONZERO_SHADOW) {
         int sx = k->filter.shadow.x & SUBPIXEL_MASK;
         int sy = k->filter.shadow.y & SUBPIXEL_MASK;
+        bool shifted = false;
         if (flags & FILTER_NONZERO_BORDER) {
             bool fix_s = (flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW);
             bool late_fix_o = (flags & FILTER_FILL_IN_SHADOW) && !(flags & FILTER_FILL_IN_BORDER) &&
@@ -3958,6 +3999,9 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
             if (!sx && !sy && !fix_s && !late_fix_o) {
                 v->bm_s = v->bm_o;
                 v->bm_s_shared = true;
+            } else if (!fix_s && (sx || sy)) {
+                ass_copy_and_shift_bitmap(&render_priv->engine, &v->bm_s, &v->bm_o, sx, sy);
+                shifted = true;
             } else {
                 ass_copy_bitmap(&render_priv->engine, &v->bm_s, &v->bm_o);
                 if (fix_s)
@@ -3970,14 +4014,15 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
             v->bm_s = v->bm;
             v->bm_s_shared = true;
         } else {
-            ass_copy_bitmap(&render_priv->engine, &v->bm_s, &v->bm);
+            ass_copy_and_shift_bitmap(&render_priv->engine, &v->bm_s, &v->bm, sx, sy);
+            shifted = true;
         }
 
         // Works right even for negative offsets
         // '>>' rounds toward negative infinity, '&' returns correct remainder
         v->bm_s.left += k->filter.shadow.x >> 6;
         v->bm_s.top  += k->filter.shadow.y >> 6;
-        if (sx || sy)
+        if (!shifted && (sx || sy))
             ass_shift_bitmap(&v->bm_s, sx, sy);
     }
 
@@ -4995,6 +5040,8 @@ typedef struct {
     int reconfigure_id, id;
     uint64_t batch_ns;
     bool prepared;
+    bool need_start_frame;
+    char pad[48];
 } EventWorker;
 
 typedef struct {
@@ -5024,8 +5071,9 @@ struct ass_event_pool {
     int serial_frames;
     unsigned lane_shift;
     bool measure_events;
+    bool use_lpt;
     const ASS_Track *cost_track;
-    EventCostHint cost_hints[256];
+    EventCostHint cost_hints[512];
 };
 
 static size_t event_pool_cache_lanes(const ASS_Renderer *priv)
@@ -5226,6 +5274,7 @@ static inline int lane_steal_tail(LaneDeque *d)
 static int steal_task(struct ass_event_pool *pool, int self_id)
 {
     int n_lanes = pool->count + 1;
+    bool from_head = pool->use_lpt;
     for (;;) {
         int best = -1;
         uint32_t best_rem = 0;
@@ -5242,7 +5291,8 @@ static int steal_task(struct ass_event_pool *pool, int self_id)
         }
         if (best < 0)
             return -1;
-        int pos = lane_steal_tail(&pool->lanes[best]);
+        int pos = from_head ? lane_pop_head(&pool->lanes[best])
+                            : lane_steal_tail(&pool->lanes[best]);
         if (pos >= 0)
             return pos;
     }
@@ -5261,10 +5311,11 @@ static uint64_t event_batch(struct ass_event_pool *pool, ASS_Renderer *renderer,
         }
         int slot = pool->lane_slots[pos];
         ASS_Event *event = pool->owner->track->events + pool->events[slot].event_index;
-        EventImages *out = pool->owner->eimg + slot;
+        EventImages tmp = {0};
         uint64_t ev_start = measure ? fle_clock() : 0;
-        if (!ass_render_event(&renderer->state, event, out))
-            out->event = NULL;
+        if (!ass_render_event(&renderer->state, event, &tmp))
+            tmp.event = NULL;
+        pool->owner->eimg[slot] = tmp;
         if (measure) {
             uint64_t elapsed = event_elapsed_ns(ev_start, fle_clock());
             pool->events[slot].cost_us = elapsed == UINT64_MAX ? 0 :
@@ -5319,8 +5370,19 @@ static void *event_worker(void *arg)
         else if (pool->job_kind == JOB_PREPARE)
             worker->prepared = ass_clone_render_settings(worker->renderer,
                     pool->owner, &worker->font_generation, &worker->reconfigure_id);
-        else
+        else {
+            if (worker->need_start_frame) {
+                ASS_Renderer *wr = worker->renderer;
+                wr->track = pool->owner->track;
+                wr->time = pool->owner->time;
+                wr->state.last_font = NULL;
+                setup_shaper(wr->state.shaper, wr);
+                wr->par_scale_x = pool->owner->par_scale_x;
+                check_cache_limits(wr, &wr->cache);
+                worker->need_start_frame = false;
+            }
             worker->batch_ns = event_batch(pool, worker->renderer, worker->id);
+        }
         ass_msg_buffer_end(&worker->messages);
         pthread_mutex_lock(&pool->lock);
         if (!--pool->pending)
@@ -5526,7 +5588,7 @@ bool ass_run_vertical_filter(ASS_Renderer *renderer, FilterFunc *plain,
         !src || !dst || src == dst || !!plain == !!param_filter ||
         (param_filter && !coeff))
         return false;
-    size_t min_pixels = (64 * 1024 + weight - 1) / weight;
+    size_t min_pixels = FFMAX((64 * 1024 + weight - 1) / weight, (size_t) 24 * 1024);
     if (width < min_pixels && src_h < (min_pixels + width - 1) / width)
         return false;
     size_t stripe = (size_t) 1 << (renderer->engine.align_order - 1);
@@ -5560,7 +5622,6 @@ bool ass_run_vertical_filter(ASS_Renderer *renderer, FilterFunc *plain,
     pool->job_kind = JOB_IDLE;
     memset(&pool->vertical, 0, sizeof(pool->vertical));
     pthread_mutex_unlock(&pool->lock);
-    drain_worker_messages(pool);
     return true;
 }
 
@@ -5569,7 +5630,7 @@ bool ass_run_blur_slices(ASS_Renderer *renderer, BlurSliceFunc *fn, void *ctx,
 {
     if (renderer->is_event_worker || !fn || items < 2 || !width || !height || !weight)
         return false;
-    size_t min_pixels = (64 * 1024 + weight - 1) / weight;
+    size_t min_pixels = FFMAX((64 * 1024 + weight - 1) / weight, (size_t) 24 * 1024);
     if (width < min_pixels && height < (min_pixels + width - 1) / width)
         return false;
     struct ass_event_pool *pool = renderer->event_pool;
@@ -5596,8 +5657,22 @@ bool ass_run_blur_slices(ASS_Renderer *renderer, BlurSliceFunc *fn, void *ctx,
     pool->job_kind = JOB_IDLE;
     memset(&pool->slice, 0, sizeof(pool->slice));
     pthread_mutex_unlock(&pool->lock);
-    drain_worker_messages(pool);
     return true;
+}
+
+static inline bool event_in_transparent_plateau(const ASS_Renderer *priv,
+                                                const ASS_Event *event,
+                                                long long now)
+{
+    const ASS_RenderPriv *known = event->render_priv;
+    if (known && known->timed_text == event->Text &&
+        known->timed_look == priv->look_generation &&
+        known->transparent_until > known->transparent_from) {
+        long long rel = now - event->Start;
+        if (rel >= known->transparent_from && rel < known->transparent_until)
+            return true;
+    }
+    return false;
 }
 
 static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
@@ -5615,6 +5690,8 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
     for (int i = 0; i < track->n_events; i++) {
         ASS_Event *event = track->events + i;
         if (event->Start <= now && now < event->Start + event->Duration) {
+            if (event_in_transparent_plateau(priv, event, now))
+                continue;
             if (pool && active < pool->capacity)
                 pool->events[active] = (EventTask) {i, 0, 0};
             if (active < serial_cap)
@@ -5630,6 +5707,8 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
     bool spike = active >= 12 || (active >= 6 && active > prev_active + 4);
     bool expensive = active >= 2 && (priv->last_event_render_ns > 4000000 || spike);
     if (priv->render_threads_set && priv->render_threads_limit <= 1)
+        goto serial;
+    if (!expensive && !priv->render_threads_set)
         goto serial;
     bool legacy = pool && pool->legacy_events;
     legacy |= active >= 32 || (priv->experimental_edges && expensive) || priv->render_threads_set;
@@ -5680,29 +5759,34 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
         int index = 0;
         for (int i = 0; i < track->n_events; i++) {
             ASS_Event *event = track->events + i;
-            if (event->Start <= now && now < event->Start + event->Duration)
+            if (event->Start <= now && now < event->Start + event->Duration) {
+                if (event_in_transparent_plateau(priv, event, now))
+                    continue;
                 pool->events[index++] = (EventTask) {i, 0, 0};
+            }
         }
     }
     int n_lanes = pool->count + 1;
     int lane_counts[4] = {0, 0, 0, 0};
-    pool->measure_events = active <= 64;
+    pool->measure_events = active <= 256;
     if (pool->cost_track != track) {
         memset(pool->cost_hints, 0, sizeof(pool->cost_hints));
         pool->cost_track = track;
     }
     bool use_lpt = false;
-    int order[64];
-    if (active <= 64) {
+    int dominant_slot = -1;
+    int order[256];
+    if (active <= 256) {
         uint64_t lane_load[4] = {0, 0, 0, 0};
         uint64_t total_load = 0;
         uint32_t max_ev = 0;
+        int max_ev_idx = -1;
         int known = 0;
         for (int i = 0; i < active; i++) {
             ASS_Event *ev = track->events + pool->events[i].event_index;
             unsigned lane = event_worker_lane(pool, ev);
             pool->events[i].lane = lane;
-            const EventCostHint *h = pool->cost_hints + ((unsigned) ev->ReadOrder & 255);
+            const EventCostHint *h = pool->cost_hints + ((unsigned) ev->ReadOrder & 511);
             uint32_t cost = 0;
             if (h->event == ev) {
                 cost = h->cost_us;
@@ -5711,9 +5795,21 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
             pool->events[i].cost_us = cost;
             lane_load[lane] += cost;
             total_load += cost;
-            if (cost > max_ev)
+            if (cost > max_ev) {
                 max_ev = cost;
+                max_ev_idx = i;
+            }
             order[i] = i;
+        }
+        // If 1 single event dominates >=75% of a >=10ms frame, defer it to owner after
+        // JOB_EVENTS finishes so all 4 cores can slice its Gaussian blur.
+        if (max_ev_idx >= 0 && max_ev >= 10000 && known * 4 >= active * 3 &&
+            (uint64_t) max_ev * 4 >= total_load * 3) {
+            dominant_slot = max_ev_idx;
+            if (total_load - max_ev < 2000) {
+                preflight_attempted = false;
+                goto serial;
+            }
         }
         if (max_ev >= 2000 && known * 4 >= active * 3) {
             use_lpt = true;
@@ -5737,6 +5833,8 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
                 uint64_t lpt_load[4] = {0, 0, 0, 0};
                 for (int k = 0; k < active; k++) {
                     int idx = order[k];
+                    if (idx == dominant_slot)
+                        continue;
                     unsigned pref = pool->events[idx].lane;
                     unsigned best = pref;
                     uint64_t best_load = lpt_load[pref];
@@ -5752,8 +5850,10 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
                 }
             }
         }
-        for (int i = 0; i < active; i++)
-            lane_counts[pool->events[i].lane]++;
+        for (int i = 0; i < active; i++) {
+            if (i != dominant_slot)
+                lane_counts[pool->events[i].lane]++;
+        }
     } else {
         for (int i = 0; i < active; i++) {
             unsigned lane = event_worker_lane(pool, track->events + pool->events[i].event_index);
@@ -5761,6 +5861,7 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
             lane_counts[lane]++;
         }
     }
+    pool->use_lpt = use_lpt;
     int lane_pos[4];
     int offset = 0;
     for (int l = 0; l < n_lanes; l++) {
@@ -5772,11 +5873,14 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
     if (use_lpt) {
         for (int k = 0; k < active; k++) {
             int idx = order[k];
-            pool->lane_slots[lane_pos[pool->events[idx].lane]++] = idx;
+            if (idx != dominant_slot)
+                pool->lane_slots[lane_pos[pool->events[idx].lane]++] = idx;
         }
     } else {
-        for (int i = 0; i < active; i++)
-            pool->lane_slots[lane_pos[pool->events[i].lane]++] = i;
+        for (int i = 0; i < active; i++) {
+            if (i != dominant_slot)
+                pool->lane_slots[lane_pos[pool->events[i].lane]++] = i;
+        }
     }
 
     unsigned occupied = 0;
@@ -5787,7 +5891,8 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
             active_lanes++;
         }
     }
-    int target_lanes = FFMIN(active, n_lanes);
+    int parallel_count = active - (dominant_slot >= 0 ? 1 : 0);
+    int target_lanes = FFMIN(parallel_count, n_lanes);
     for (int i = 0; i < n_lanes && active_lanes < target_lanes; i++) {
         if (!(occupied & (1U << i))) {
             occupied |= 1U << i;
@@ -5847,9 +5952,13 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
         worker->renderer->cache.composite_max_size = w_composite;
         if (!(prepare_parallel ? worker->prepared :
                 ass_clone_render_settings(worker->renderer, priv,
-                    &worker->font_generation, &worker->reconfigure_id)) ||
-            !ass_start_frame(worker->renderer, track, now))
+                    &worker->font_generation, &worker->reconfigure_id)))
             goto serial;
+        if (worker->renderer->library->num_fontdata != worker->renderer->num_emfonts) {
+            worker->renderer->num_emfonts = ass_update_embedded_fonts(
+                worker->renderer->fontselect, worker->renderer->num_emfonts);
+        }
+        worker->need_start_frame = true;
     }
     // Resource readiness is not admission: certify every restricted frame.
     if (restricted) {
@@ -5874,16 +5983,32 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
         pthread_cond_wait(&pool->done, &pool->lock);
     pool->job_kind = JOB_IDLE;
     pthread_mutex_unlock(&pool->lock);
+    if (dominant_slot >= 0) {
+        // Pool is JOB_IDLE now: render the dominant heavy event on owner so all 4 cores
+        // can slice its Gaussian blur.
+        ASS_Event *dom_ev = track->events + pool->events[dominant_slot].event_index;
+        EventImages tmp = {0};
+        uint64_t dom_start = fle_clock();
+        if (!ass_render_event(&priv->state, dom_ev, &tmp))
+            tmp.event = NULL;
+        priv->eimg[dominant_slot] = tmp;
+        uint64_t dom_ns = event_elapsed_ns(dom_start, fle_clock());
+        if (pool->measure_events)
+            pool->events[dominant_slot].cost_us = dom_ns == UINT64_MAX ? 0 :
+                (uint32_t) FFMIN(dom_ns >> 10, UINT32_MAX);
+        if (dom_ns != UINT64_MAX && main_ns != UINT64_MAX)
+            main_ns += dom_ns;
+    }
     if (pool->measure_events) {
         for (int i = 0; i < active; i++) {
             ASS_Event *ev = track->events + pool->events[i].event_index;
-            EventCostHint *h = pool->cost_hints + ((unsigned) ev->ReadOrder & 255);
+            EventCostHint *h = pool->cost_hints + ((unsigned) ev->ReadOrder & 511);
             h->event = ev;
             h->cost_us = pool->events[i].cost_us;
         }
     }
     drain_worker_messages(pool);
-    if (restricted) {
+    {
         uint64_t work_ns = main_ns;
         bool valid = main_ns != UINT64_MAX;
         for (int i = 0; i < pool->count; i++) {
@@ -6266,15 +6391,15 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
     int cnt = 0;
     bool parallel = false;
 #ifdef ASS_EVENT_THREADS
-    int serial_events[64];
+    int serial_events[256];
     int serial_active = -1;
     parallel = render_events_parallel(priv, track, now, &cnt,
-                                      serial_events, 64, &serial_active);
+                                      serial_events, 256, &serial_active);
     uint64_t event_start = !parallel ? fle_clock() : 0;
 #endif
     if (!parallel) {
 #ifdef ASS_EVENT_THREADS
-        if (serial_active >= 0 && serial_active <= 64) {
+        if (serial_active >= 0 && serial_active <= 256) {
             for (int k = 0; k < serial_active; k++) {
                 ASS_Event *event = track->events + serial_events[k];
                 if (cnt >= priv->eimg_size) {
@@ -6292,6 +6417,8 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
             ASS_Event *event = track->events + i;
             if ((event->Start <= now)
                 && (now < (event->Start + event->Duration))) {
+                if (event_in_transparent_plateau(priv, event, now))
+                    continue;
                 if (cnt >= priv->eimg_size) {
                     priv->eimg_size += 100;
                     priv->eimg =
@@ -6341,7 +6468,7 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
     for (int i = 0; i < cnt; i++) {
         ASS_Image *cur = priv->eimg[i].imgs;
         while (cur) {
-            if (_a(cur->color) >= alpha_skip) {
+            if (_a(cur->color) >= alpha_skip || !cur->w || !cur->h) {
                 cur = ass_free_image(cur);
                 continue;
             }
