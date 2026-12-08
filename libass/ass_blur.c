@@ -150,18 +150,22 @@ static double find_method_geometry(BlurMethod *blur, double r2, int blur_mode)
 {
     double frac = frexp(sqrt(0.11569 * r2 + 0.20591047), &blur->level);
     if (blur_mode >= 2) {
-        if (blur->level == 0 && r2 >= 2.0)
+        if (blur->level == 0 && r2 >= 1.75)
             blur->level = 1;
-        else if (blur->level == 1 && r2 * 0.0625 >= 0.85)
+        else if (blur->level >= 1 && r2 * pow(0.0625, blur->level) >= 0.85)
+            blur->level++;
+        blur->radius = 4;
+        return pow(0.25, blur->level);
+    }
+    if (blur_mode == 1) {
+        if (blur->level == 0 && r2 >= 3.5)
+            blur->level = 1;
+        else if (blur->level == 1 && r2 * 0.0625 >= 1.25)
             blur->level = 2;
         blur->radius = 4;
         return pow(0.25, blur->level);
     }
     double mul = pow(0.25, blur->level);
-    if (blur_mode == 1) {
-        blur->radius = 4;
-        return mul;
-    }
     blur->radius = 8 - (int) ((10.1525 + 0.8335 * mul) * (1 - frac));
     blur->radius = FFMAX(blur->radius, 4);
     return mul;
@@ -1206,11 +1210,12 @@ bool ass_gaussian_blur(ASS_Renderer *renderer, Bitmap *bm, const Bitmap *src,
           r2x >= 0.25 && r2x <= 1.75 && r2y >= 0.25 && r2y <= 1.75 &&
           fabs(r2x - r2y) <= 0.35) ||
          (renderer->experimental_edges == 1 &&
-          r2x >= 0.35 && r2x <= 0.78 && r2y >= 0.35 && r2y <= 0.78 &&
-          fabs(r2x - r2y) <= 0.15)) &&
+          r2x >= 0.35 && r2x <= 1.15 && r2y >= 0.35 && r2y <= 1.15 &&
+          fabs(r2x - r2y) <= 0.20)) &&
         src->w > 1 && src->h > 1) {
+        int max_passes = renderer->experimental_edges >= 2 ? 3 : 2;
         int passes = (int) (r2x + r2y + 0.5);
-        passes = FFMINMAX(passes, 1, 3);
+        passes = FFMINMAX(passes, 1, max_passes);
         Bitmap dst = {0};
         if (ass_be_blur_padded_pipeline(renderer, &dst, src, passes)) {
             ass_free_bitmap(bm);

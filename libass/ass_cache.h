@@ -70,6 +70,7 @@ typedef struct {
 
 typedef struct {
     bool valid;
+    bool is_drawing;
     ASS_Outline outline[2];
     OutlineLod *lod;
     uint8_t lod_next;

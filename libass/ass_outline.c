@@ -890,6 +890,11 @@ bool ass_outline_transform_2d_clipped(ASS_Outline *outline, const ASS_Outline *s
         ASS_Rect hull;
         compute_points_hull(source->points + first_point, n_pts, &hull);
 
+        if (axis_aligned &&
+            (hull.x_max < local_clip.x_min || hull.x_min > local_clip.x_max ||
+             hull.y_max < local_clip.y_min || hull.y_min > local_clip.y_max))
+            continue;
+
         // An affine transform maps the control hull inside this corner box.
         // Only reject closed contours wholly outside the padded clip.
         double lower[2] = {OUTLINE_MAX, OUTLINE_MAX};

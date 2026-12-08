@@ -440,6 +440,78 @@ static bool add_cubic_split(RasterizerData *rst, const ASS_Vector *pt_in,
 }
 
 
+#if defined(__ARM_NEON)
+static size_t contour_split_f32(const ASS_Vector *points, size_t begin,
+                                size_t end, int tolerance)
+{
+    int32_t bx = points[begin].x;
+    int32_t by = points[begin].y;
+    float dx = (float) (points[end].x - bx);
+    float dy = (float) (points[end].y - by);
+    float length2 = dx * dx + dy * dy;
+    float err = (float) tolerance * FFMAX(fabsf(dx), fabsf(dy));
+    float len2_err = length2 + err;
+    float largest = 0.0f;
+    size_t split = begin;
+    size_t i = begin + 1;
+    if (length2 > 0.0f) {
+        int32x4_t vbx = vdupq_n_s32(bx);
+        int32x4_t vby = vdupq_n_s32(by);
+        float32x4_t vdx = vdupq_n_f32(dx);
+        float32x4_t vdy = vdupq_n_f32(dy);
+        float32x4_t verr = vdupq_n_f32(err);
+        float32x4_t vlen2err = vdupq_n_f32(len2_err);
+        float32x4_t best = vdupq_n_f32(0.0f);
+        uint32x4_t indices = vdupq_n_u32((uint32_t) begin);
+        const uint32_t offsets[4] = {0, 1, 2, 3};
+        uint32x4_t lanes = vld1q_u32(offsets);
+        for (; i + 4 <= end; i += 4) {
+            int32x4x2_t p = vld2q_s32((const int32_t *) (points + i));
+            float32x4_t x = vcvtq_f32_s32(vsubq_s32(p.val[0], vbx));
+            float32x4_t y = vcvtq_f32_s32(vsubq_s32(p.val[1], vby));
+            float32x4_t dot = vmlaq_f32(vmulq_f32(x, vdx), y, vdy);
+            float32x4_t cross = vmlsq_f32(vmulq_f32(y, vdx), x, vdy);
+            float32x4_t score = vmaxq_f32(
+                vsubq_f32(vabsq_f32(cross), verr),
+                vmaxq_f32(vsubq_f32(vnegq_f32(dot), verr),
+                          vsubq_f32(dot, vlen2err)));
+            uint32x4_t larger = vcgtq_f32(score, best);
+            best = vmaxq_f32(score, best);
+            indices = vbslq_u32(larger, vaddq_u32(lanes, vdupq_n_u32((uint32_t) i)), indices);
+        }
+        float scores[4];
+        uint32_t positions[4];
+        vst1q_f32(scores, best);
+        vst1q_u32(positions, indices);
+        for (int lane = 0; lane < 4; lane++) {
+            if (scores[lane] > largest ||
+                (scores[lane] == largest && positions[lane] < split)) {
+                largest = scores[lane];
+                split = positions[lane];
+            }
+        }
+    }
+    for (; i < end; i++) {
+        float x = (float) (points[i].x - bx);
+        float y = (float) (points[i].y - by);
+        float score;
+        if (length2 == 0.0f) {
+            score = fabsf(x) + fabsf(y);
+        } else {
+            float dot = dx * x + dy * y;
+            float cross = dx * y - dy * x;
+            score = FFMAX(fabsf(cross) - err,
+                          FFMAX(-dot - err, dot - len2_err));
+        }
+        if (score > largest) {
+            largest = score;
+            split = i;
+        }
+    }
+    return split;
+}
+#endif
+
 #if UINTPTR_MAX == UINT32_MAX || defined(__aarch64__)
 static size_t contour_split32(const ASS_Vector *points, size_t begin,
                               size_t end, int tolerance)
@@ -1000,6 +1072,9 @@ bool ass_outline_simplify(ASS_Outline *dst, const ASS_Outline *src,
         bool narrow = tolerance >= 0 && tolerance <= 128 &&
             bw <= 32500 && bh <= 32500;
 #endif
+#if defined(__ARM_NEON)
+        bool f32_ok = tolerance >= 0 && bw <= (1 << 22) && bh <= (1 << 22);
+#endif
         size_t used = 0;
         stack[used++] = 0;
         stack[used++] = corner;
@@ -1010,6 +1085,11 @@ bool ass_outline_simplify(ASS_Outline *dst, const ASS_Outline *src,
 #if UINTPTR_MAX == UINT32_MAX || defined(__aarch64__)
             if (narrow) {
                 split = contour_split32(pts, beg_i, end_i, tolerance);
+            } else
+#endif
+#if defined(__ARM_NEON)
+            if (f32_ok) {
+                split = contour_split_f32(pts, beg_i, end_i, tolerance);
             } else
 #endif
             {

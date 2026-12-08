@@ -418,12 +418,14 @@ bool ass_outline_to_bitmap(RenderContext *state, Bitmap *bm,
 {
     ASS_Renderer *render_priv = state->renderer;
     RasterizerData *rst = &state->rasterizer;
-    // Contour rejection is opt-in because it can change edge rounding.
-    const ASS_Rect *contour_clip = render_priv->experimental_edges ? clip : NULL;
+    // Contour rejection is opt-in; simplification protects normal readable text
+    // (< 320 pts when sharp) while still simplifying dense brush/art outlines.
     int edges = render_priv->experimental_edges;
+    const ASS_Rect *contour_clip = edges ? clip : NULL;
+    size_t min_pts = state->allow_outline_approx ? 256 : 320;
     bool complex = !pre_simplified &&
-                   ((outline1 && outline1->n_points >= 256) ||
-                    (outline2 && outline2->n_points >= 256));
+                   ((outline1 && outline1->n_points >= min_pts) ||
+                    (outline2 && outline2->n_points >= min_pts));
     int simplify = edges && !clip && complex ? (edges >= 2 ? 96 : 64) : 0;
     int original_error = rst->outline_error;
     if (simplify) rst->outline_error = edges >= 2 ? 40 : 24;

@@ -302,6 +302,7 @@ struct render_context {
     int32_t effect_skip_timing;
     bool reset_effect;
     bool has_karaoke;
+    bool allow_outline_approx;
 
     enum {
         SCROLL_LR,              // left-to-right

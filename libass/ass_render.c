@@ -586,7 +586,8 @@ render_glyph(RenderContext *state, Bitmap *bm, int dst_x, int dst_y,
 
 static bool quantize_transform(double m[3][3], ASS_Vector *pos,
                                ASS_DVector *offset, bool first,
-                               int pos_shift, BitmapHashKey *key)
+                               int pos_shift, int matrix_shift,
+                               BitmapHashKey *key)
 {
     // Full transform:
     // x_out = (m_xx * x + m_xy * y + m_xz) / z,
@@ -691,7 +692,16 @@ static bool quantize_transform(double m[3][3], ASS_Vector *pos,
             double val = m[i][j] * mul[j];
             if (!(fabs(val) < max_val))
                 return false;
-            qm[i][j] = ass_lrint(val);
+            int32_t q = ass_lrint(val);
+            if (matrix_shift > 0) {
+                int32_t min_abs = 1 << (matrix_shift + 2);
+                if (abs(q) >= min_abs) {
+                    int32_t step = 1 << matrix_shift;
+                    q = (q >= 0) ? ((q + (step >> 1)) & ~(step - 1))
+                                 : -((-q + (step >> 1)) & ~(step - 1));
+                }
+            }
+            qm[i][j] = q;
         }
 
     // x_lim = |m_xx| * dx + |m_xy| * dy
@@ -830,9 +840,10 @@ static Bitmap *get_vector_clip(RenderContext *state, ASS_Vector *pos,
 
     BitmapHashKey key = {0};
     key.outline = get_clip_drawing_outline(state);
+    int clip_pos_shift = render_priv->experimental_edges >= 2 ? SUBPIXEL_ORDER :
+        (render_priv->experimental_edges ? SUBPIXEL_ORDER - 1 : 0);
     if (!key.outline || !key.outline->valid ||
-            !quantize_transform(m, pos, NULL, true,
-                                render_priv->experimental_edges >= 2 ? 1 : 0, &key))
+            !quantize_transform(m, pos, NULL, true, clip_pos_shift, 0, &key))
         return NULL;
 
     bool crop_to_target = false;
@@ -891,7 +902,10 @@ static Bitmap *get_vector_clip(RenderContext *state, ASS_Vector *pos,
         }
     }
 
-    return ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
+    state->allow_outline_approx = render_priv->experimental_edges != 0;
+    Bitmap *bm = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
+    state->allow_outline_approx = false;
+    return bm;
 }
 
 static ASS_Image *ass_free_image(ASS_Image *img);
@@ -1525,6 +1539,7 @@ init_render_context(RenderContext *state, ASS_Event *event)
     state->effect_skip_timing = 0;
     state->reset_effect = false;
     state->has_karaoke = false;
+    state->allow_outline_approx = false;
 
     ass_apply_transition_effects(state);
     if (state->timed) {
@@ -1674,6 +1689,7 @@ size_t ass_outline_construct(void *key, void *value, void *priv)
             if (!ass_drawing_parse(&v->outline[0], &bbox, text, render_priv->library))
                 return base_size + outline_key->u.drawing.text.len;
 
+            v->is_drawing = true;
             v->advance = bbox.x_max - bbox.x_min;
             v->asc = bbox.y_max - bbox.y_min;
             v->desc = 0;
@@ -1691,10 +1707,14 @@ size_t ass_outline_construct(void *key, void *value, void *priv)
             if (!ass_outline_scale_pow2(&src, &k->outline->outline[0],
                                         k->scale_ord_x, k->scale_ord_y))
                 return base_size;
+            int32_t stroke_eps = STROKER_PRECISION;
+            if (render_priv->experimental_edges >= 1 &&
+                k->outline->is_drawing && k->outline->outline[0].n_points >= 256)
+                stroke_eps = STROKER_PRECISION * (render_priv->experimental_edges >= 2 ? 4 : 2);
             if (!ass_outline_stroke(&v->outline[0], &v->outline[1], &src,
                                     k->border.x * STROKER_PRECISION,
                                     k->border.y * STROKER_PRECISION,
-                                    STROKER_PRECISION)) {
+                                    stroke_eps)) {
                 ass_msg(render_priv->library, MSGL_WARN, "Cannot stroke outline");
                 ass_outline_free(&v->outline[0]);
                 ass_outline_free(&v->outline[1]);
@@ -2053,24 +2073,31 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
 #endif
 
     int pos_shift = 0;
+    int matrix_shift = 0;
     if (render_priv->experimental_edges) {
         double r2 = (filter->blur_x || filter->blur_y) ?
             FFMAX(restore_blur(filter->blur_x), restore_blur(filter->blur_y)) : 0.0;
         if (info->drawing_text.str || r2 >= 1.25)
             pos_shift = render_priv->experimental_edges >= 2 ? SUBPIXEL_ORDER : SUBPIXEL_ORDER - 1;
+        if (render_priv->experimental_edges >= 2 && r2 >= 2.0)
+            matrix_shift = 2;
+        else if (render_priv->experimental_edges == 1 && r2 >= 2.5)
+            matrix_shift = 1;
     }
     BitmapHashKey key = {0};
     key.outline = info->outline;
-    if (!quantize_transform(m, pos, offset, first, pos_shift, &key))
+    if (!quantize_transform(m, pos, offset, first, pos_shift, matrix_shift, &key))
         return;
 
     set_bitmap_clip(state, info, *pos, &key, filter);
     int raster_tol = pos_shift ?
         (render_priv->experimental_edges >= 2 ? 4 * RASTERIZER_PRECISION : 2 * RASTERIZER_PRECISION) :
         RASTERIZER_PRECISION;
+    state->allow_outline_approx = pos_shift != 0;
     state->rasterizer.outline_error = raster_tol;
     info->bm = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
     state->rasterizer.outline_error = RASTERIZER_PRECISION;
+    state->allow_outline_approx = false;
     if (!info->bm || !info->bm->buffer)
         info->bm = NULL;
 
@@ -2191,13 +2218,15 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
 
     key.outline = ass_cache_get(render_priv->cache.outline_cache, &ol_key, render_priv);
     if (!key.outline || !key.outline->valid ||
-            !quantize_transform(m, pos_o, offset, false, pos_shift, &key))
+            !quantize_transform(m, pos_o, offset, false, pos_shift, matrix_shift, &key))
         return;
 
     set_bitmap_clip(state, info, *pos_o, &key, filter);
+    state->allow_outline_approx = pos_shift != 0;
     state->rasterizer.outline_error = raster_tol;
     info->bm_o = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
     state->rasterizer.outline_error = RASTERIZER_PRECISION;
+    state->allow_outline_approx = false;
     if (!info->bm_o || !info->bm_o->buffer) {
         info->bm_o = NULL;
         *pos_o = *pos;
@@ -2231,11 +2260,13 @@ static const ASS_Outline *select_outline_lod(OutlineHashValue *ov,
                                              const BitmapHashKey *k,
                                              const double m[3][3],
                                              int edges,
+                                             bool allow_approx,
                                              bool *pre_simplified)
 {
     *pre_simplified = false;
+    size_t min_pts = allow_approx ? 256 : 320;
     if (!edges ||
-        (ov->outline[0].n_points < 256 && ov->outline[1].n_points < 256))
+        (ov->outline[0].n_points < min_pts && ov->outline[1].n_points < min_pts))
         return ov->outline;
 
     double sx = hypot(m[0][0], m[1][0]);
@@ -2308,8 +2339,10 @@ size_t ass_bitmap_construct(void *key, void *value, void *priv)
     restore_transform(m, k);
 
     bool pre_simplified = false;
+    int edges = state->renderer->experimental_edges;
     const ASS_Outline *src_ol = select_outline_lod(k->outline, k, m,
-                                                   state->renderer->experimental_edges,
+                                                   edges,
+                                                   state->allow_outline_approx,
                                                    &pre_simplified);
 
     ASS_Rect clip = {k->clip_min.x, k->clip_min.y, k->clip_max.x, k->clip_max.y};
@@ -2325,9 +2358,45 @@ size_t ass_bitmap_construct(void *key, void *value, void *priv)
             ass_outline_transform_3d(&outline[0], &src_ol[0], m);
             ass_outline_transform_3d(&outline[1], &src_ol[1], m);
         }
-    } else if (state->renderer->experimental_edges && k->clip_align) {
-        ass_outline_transform_2d_clipped(&outline[0], &src_ol[0], m, &clip);
-        ass_outline_transform_2d_clipped(&outline[1], &src_ol[1], m, &clip);
+    } else if (edges && k->clip_align) {
+        const ASS_Rect *cb = &k->outline->cbox;
+        double lower[2] = {OUTLINE_MAX, OUTLINE_MAX};
+        double upper[2] = {-OUTLINE_MAX, -OUTLINE_MAX};
+        bool bounds_ok = true;
+        for (int corner = 0; corner < 4 && bounds_ok; corner++) {
+            int32_t cx = corner & 1 ? cb->x_max : cb->x_min;
+            int32_t cy = corner & 2 ? cb->y_max : cb->y_min;
+            for (int a = 0; a < 2; a++) {
+                double v = m[a][0] * cx + m[a][1] * cy + m[a][2];
+                if (!(fabs(v) < OUTLINE_MAX - 1)) {
+                    bounds_ok = false;
+                    break;
+                }
+                lower[a] = FFMIN(lower[a], v);
+                upper[a] = FFMAX(upper[a], v);
+            }
+        }
+        double cx0 = (double) clip.x_min * 64 - 1;
+        double cy0 = (double) clip.y_min * 64 - 1;
+        double cx1 = (double) clip.x_max * 64 + 1;
+        double cy1 = (double) clip.y_max * 64 + 1;
+        if (bounds_ok && (upper[0] < cx0 || upper[1] < cy0 ||
+                          lower[0] > cx1 || lower[1] > cy1)) {
+            outline[0].n_points = outline[0].n_segments = 0;
+            outline[1].n_points = outline[1].n_segments = 0;
+        } else if (bounds_ok && lower[0] >= cx0 && upper[0] <= cx1 &&
+                   lower[1] >= cy0 && upper[1] <= cy1) {
+            if (reuse) {
+                ass_outline_transform_2d_reuse(&outline[0], &src_ol[0], m);
+                ass_outline_transform_2d_reuse(&outline[1], &src_ol[1], m);
+            } else {
+                ass_outline_transform_2d(&outline[0], &src_ol[0], m);
+                ass_outline_transform_2d(&outline[1], &src_ol[1], m);
+            }
+        } else {
+            ass_outline_transform_2d_clipped(&outline[0], &src_ol[0], m, &clip);
+            ass_outline_transform_2d_clipped(&outline[1], &src_ol[1], m, &clip);
+        }
     } else if (reuse) {
         ass_outline_transform_2d_reuse(&outline[0], &src_ol[0], m);
         ass_outline_transform_2d_reuse(&outline[1], &src_ol[1], m);
@@ -3493,12 +3562,31 @@ static void render_and_combine_glyphs(RenderContext *state,
                     double blur_scale_x = state->blur_scale_x * blur_radius_scale;
                     double blur_scale_y = state->blur_scale_y * blur_radius_scale;
                     if (blur_scale_x == blur_scale_y) {
-                        filter->blur_x = filter->blur_y =
-                            quantize_blur(info->blur * blur_scale_x, &shadow_mask_x);
+                        int q = quantize_blur(info->blur * blur_scale_x, &shadow_mask_x);
+                        if (render_priv->experimental_edges && restore_blur(q) >= 2.0) {
+                            q = render_priv->experimental_edges >= 2 ? ((q + 2) & ~3) : ((q + 1) & ~1);
+                            if (render_priv->experimental_edges >= 2)
+                                shadow_mask_x |= SUBPIXEL_MASK;
+                        }
+                        filter->blur_x = filter->blur_y = q;
                         shadow_mask_y = shadow_mask_x;
                     } else {
-                        filter->blur_x = quantize_blur(info->blur * blur_scale_x, &shadow_mask_x);
-                        filter->blur_y = quantize_blur(info->blur * blur_scale_y, &shadow_mask_y);
+                        int qx = quantize_blur(info->blur * blur_scale_x, &shadow_mask_x);
+                        int qy = quantize_blur(info->blur * blur_scale_y, &shadow_mask_y);
+                        if (render_priv->experimental_edges) {
+                            if (restore_blur(qx) >= 2.0) {
+                                qx = render_priv->experimental_edges >= 2 ? ((qx + 2) & ~3) : ((qx + 1) & ~1);
+                                if (render_priv->experimental_edges >= 2)
+                                    shadow_mask_x |= SUBPIXEL_MASK;
+                            }
+                            if (restore_blur(qy) >= 2.0) {
+                                qy = render_priv->experimental_edges >= 2 ? ((qy + 2) & ~3) : ((qy + 1) & ~1);
+                                if (render_priv->experimental_edges >= 2)
+                                    shadow_mask_y |= SUBPIXEL_MASK;
+                            }
+                        }
+                        filter->blur_x = qx;
+                        filter->blur_y = qy;
                     }
                 }
                 if (flags & FILTER_NONZERO_SHADOW) {
