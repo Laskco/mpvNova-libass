@@ -55,7 +55,8 @@
 #define STALE_CACHE_FRAMES 96   // evict unused bitmap/composite/outline entries after ~4s at 24fps
 #define BITMAP_CACHE_WARM_FLOOR (8 * MEGABYTE)
 #define COMPOSITE_CACHE_WARM_FLOOR (4 * MEGABYTE)
-#define OUTLINE_CACHE_WARM_FLOOR 1024
+#define OUTLINE_CACHE_WARM_FLOOR (4 * MEGABYTE)
+#define OUTLINE_CACHE_MAX_BYTES (24 * MEGABYTE)
 
 #define PARSED_FADE (1<<0)
 #define PARSED_A    (1<<1)
@@ -300,6 +301,7 @@ struct render_context {
     int32_t effect_timing;
     int32_t effect_skip_timing;
     bool reset_effect;
+    bool has_karaoke;
 
     enum {
         SCROLL_LR,              // left-to-right
@@ -453,6 +455,8 @@ typedef struct render_priv {
     const char *untimed_text;
     uint32_t untimed_look;
     size_t untimed_text_len;
+    const char *hard_overrides_text;
+    uint8_t has_hard_overrides;
 } RenderPriv;
 
 typedef struct {

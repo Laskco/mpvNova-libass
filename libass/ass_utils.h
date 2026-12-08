@@ -313,16 +313,23 @@ static inline int mystrtod(char **p, double *res)
     } else if (*s == '+') {
         s++;
     }
-    uint64_t val = 0;
+    uint32_t val32 = 0;
+    uint64_t val64 = 0;
     int sig_digits = 0;
     bool has_digits = false;
     while ((unsigned) (*s - '0') < 10u) {
         unsigned d = (unsigned) (*s - '0');
         has_digits = true;
-        if (val || d) {
-            if (++sig_digits > 15)
-                goto slow;
-            val = val * 10 + d;
+        if (sig_digits || d) {
+            if (++sig_digits <= 9) {
+                val32 = val32 * 10u + d;
+            } else {
+                if (sig_digits == 10)
+                    val64 = val32;
+                else if (sig_digits > 15)
+                    goto slow;
+                val64 = val64 * 10u + d;
+            }
         }
         s++;
     }
@@ -334,17 +341,27 @@ static inline int mystrtod(char **p, double *res)
             has_digits = true;
             if (++frac > 15)
                 goto slow;
-            if (val || d) {
-                if (++sig_digits > 15)
-                    goto slow;
-                val = val * 10 + d;
+            if (sig_digits || d) {
+                if (++sig_digits <= 9) {
+                    val32 = val32 * 10u + d;
+                } else {
+                    if (sig_digits == 10)
+                        val64 = val32;
+                    else if (sig_digits > 15)
+                        goto slow;
+                    val64 = val64 * 10u + d;
+                }
             }
             s++;
         }
     }
-    if (!has_digits || *s == 'e' || *s == 'E')
+    if (!has_digits) {
+        *res = 0.0;
+        return 0;
+    }
+    if (*s == 'e' || *s == 'E')
         goto slow;
-    double v = (double) val;
+    double v = sig_digits <= 9 ? (double) val32 : (double) val64;
     if (frac)
         v /= pow10_tbl[frac];
     *res = neg ? -v : v;

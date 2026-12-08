@@ -47,6 +47,10 @@ struct ass_font {
     FT_Library ftlibrary;
     int faces_uid[ASS_FONT_MAX_FACES];
     FT_Face faces[ASS_FONT_MAX_FACES];
+    FT_Long face_style_flags[ASS_FONT_MAX_FACES];
+    int face_weight[ASS_FONT_MAX_FACES];
+    int32_t face_size_d6[ASS_FONT_MAX_FACES];
+    bool face_is_ps[ASS_FONT_MAX_FACES];
     struct hb_font_t *hb_fonts[ASS_FONT_MAX_FACES];
     // Per-face glyph index cache: (uint64_t) symbol << 32 | (glyph_index + 1)
     uint64_t *char_indices[ASS_FONT_MAX_FACES];
@@ -63,6 +67,7 @@ void ass_charmap_magic(ASS_Library *library, FT_Face face);
 ASS_Font *ass_font_new(ASS_Renderer *render_priv, ASS_FontDesc *desc);
 bool ass_font_primary_equal(const ASS_Font *a, const ASS_Font *b);
 void ass_face_set_size(FT_Face face, double size);
+void ass_font_set_size(ASS_Font *font, int face_index, double size);
 int ass_face_get_weight(FT_Face face);
 FT_Long ass_face_get_style_flags(FT_Face face);
 bool ass_face_is_postscript(FT_Face face);

@@ -835,6 +835,7 @@ static Bitmap *get_vector_clip(RenderContext *state, ASS_Vector *pos,
                                 render_priv->experimental_edges >= 2 ? 1 : 0, &key))
         return NULL;
 
+    bool crop_to_target = false;
     if (target_box) {
         static Bitmap empty_clip = {0};
         if (!key.outline->outline[0].n_points)
@@ -846,19 +847,28 @@ static Bitmap *get_vector_clip(RenderContext *state, ASS_Vector *pos,
             double y0 = key.outline->cbox.y_min * sy + render_priv->settings.top_margin;
             double x1 = key.outline->cbox.x_max * sx + render_priv->settings.left_margin;
             double y1 = key.outline->cbox.y_max * sy + render_priv->settings.top_margin;
-            if (isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1) &&
-                (x1 + 4.0 < target_box->x_min || x0 - 4.0 > target_box->x_max ||
-                 y1 + 4.0 < target_box->y_min || y0 - 4.0 > target_box->y_max))
-                return &empty_clip;
+            if (isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1)) {
+                if (x1 + 4.0 < target_box->x_min || x0 - 4.0 > target_box->x_max ||
+                    y1 + 4.0 < target_box->y_min || y0 - 4.0 > target_box->y_max)
+                    return &empty_clip;
+                double cw = FFMIN(x1, (double) render_priv->width) - FFMAX(x0, 0.0);
+                double ch = FFMIN(y1, (double) render_priv->height) - FFMAX(y0, 0.0);
+                double tw = (double) (target_box->x_max - target_box->x_min + 128);
+                double th = (double) (target_box->y_max - target_box->y_min + 128);
+                if (cw > 0 && ch > 0 && cw * ch >= 128.0 * 1024.0 &&
+                    tw * th * 4.0 < cw * ch)
+                    crop_to_target = true;
+            }
         }
     }
 
     // Bound vector-clip rasterization to the screen (and quantized target
-    // image box when provided). Pixels outside this box are never read.
+    // image box when the clip is much larger than the target, preserving
+    // cache sharing across multiple events using the same clip).
     if (render_priv->width > 0 && render_priv->height > 0) {
         int32_t cx0 = 0, cy0 = 0;
         int32_t cx1 = render_priv->width, cy1 = render_priv->height;
-        if (target_box) {
+        if (crop_to_target) {
             int32_t qx0 = target_box->x_min & ~63;
             int32_t qy0 = target_box->y_min & ~63;
             int32_t qx1 = (target_box->x_max + 63) & ~63;
@@ -1514,6 +1524,7 @@ init_render_context(RenderContext *state, ASS_Event *event)
     state->effect_timing = 0;
     state->effect_skip_timing = 0;
     state->reset_effect = false;
+    state->has_karaoke = false;
 
     ass_apply_transition_effects(state);
     if (state->timed) {
@@ -1521,8 +1532,21 @@ init_render_context(RenderContext *state, ASS_Event *event)
         state->plateau_unbounded = true;
         state->alpha_plateau_valid = false;
     }
-    state->explicit = state->evt_type != EVENT_NORMAL ||
-                      ass_event_has_hard_overrides(event->Text);
+    if (state->evt_type != EVENT_NORMAL) {
+        state->explicit = 1;
+    } else {
+        ASS_RenderPriv *known = event->render_priv;
+        if (known && known->hard_overrides_text == event->Text) {
+            state->explicit = known->has_hard_overrides;
+        } else {
+            int hard = ass_event_has_hard_overrides(event->Text);
+            if (known) {
+                known->hard_overrides_text = event->Text;
+                known->has_hard_overrides = (uint8_t) (hard != 0);
+            }
+            state->explicit = hard;
+        }
+    }
 
     ass_reset_render_context(state, NULL);
     state->alignment = state->style->Alignment;
@@ -1613,25 +1637,32 @@ get_outline_glyph(RenderContext *state, GlyphInfo *info)
     info->desc = ass_lrint(desc * scale.y);
 }
 
+static inline size_t outline_bytes(const ASS_Outline *ol)
+{
+    return ol->max_points * sizeof(*ol->points) +
+           ol->max_segments * sizeof(*ol->segments);
+}
+
 size_t ass_outline_construct(void *key, void *value, void *priv)
 {
     ASS_Renderer *render_priv = priv;
     OutlineHashKey *outline_key = key;
     OutlineHashValue *v = value;
     memset(v, 0, sizeof(*v));
+    const size_t base_size = sizeof(OutlineHashKey) + sizeof(OutlineHashValue);
 
     switch (outline_key->type) {
     case OUTLINE_GLYPH:
         {
             GlyphHashKey *k = &outline_key->u.glyph;
-            ass_face_set_size(k->font->faces[k->face_index], k->size);
+            ass_font_set_size(k->font, k->face_index, k->size);
             if (!ass_font_get_glyph(k->font, k->face_index, k->glyph_index,
                                     render_priv->settings.hinting))
-                return 1;
+                return base_size;
             if (!ass_get_glyph_outline(&v->outline[0], &v->advance,
                                        k->font->faces[k->face_index],
                                        k->flags))
-                return 1;
+                return base_size;
             ass_font_get_asc_desc(k->font, k->face_index,
                                   &v->asc, &v->desc);
             break;
@@ -1641,7 +1672,7 @@ size_t ass_outline_construct(void *key, void *value, void *priv)
             ASS_Rect bbox;
             const char *text = outline_key->u.drawing.text.str;  // always zero-terminated
             if (!ass_drawing_parse(&v->outline[0], &bbox, text, render_priv->library))
-                return 1;
+                return base_size + outline_key->u.drawing.text.len;
 
             v->advance = bbox.x_max - bbox.x_min;
             v->asc = bbox.y_max - bbox.y_min;
@@ -1659,7 +1690,7 @@ size_t ass_outline_construct(void *key, void *value, void *priv)
             ASS_Outline src;
             if (!ass_outline_scale_pow2(&src, &k->outline->outline[0],
                                         k->scale_ord_x, k->scale_ord_y))
-                return 1;
+                return base_size;
             if (!ass_outline_stroke(&v->outline[0], &v->outline[1], &src,
                                     k->border.x * STROKER_PRECISION,
                                     k->border.y * STROKER_PRECISION,
@@ -1668,7 +1699,7 @@ size_t ass_outline_construct(void *key, void *value, void *priv)
                 ass_outline_free(&v->outline[0]);
                 ass_outline_free(&v->outline[1]);
                 ass_outline_free(&src);
-                return 1;
+                return base_size;
             }
             ass_outline_free(&src);
             break;
@@ -1677,7 +1708,7 @@ size_t ass_outline_construct(void *key, void *value, void *priv)
         {
             ASS_Outline *ol = &v->outline[0];
             if (!ass_outline_alloc(ol, 4, 4))
-                return 1;
+                return base_size;
             ol->points[0].x = ol->points[3].x = 0;
             ol->points[1].x = ol->points[2].x = 64;
             ol->points[0].y = ol->points[1].y = 0;
@@ -1690,7 +1721,7 @@ size_t ass_outline_construct(void *key, void *value, void *priv)
             break;
         }
     default:
-        return 1;
+        return base_size;
     }
 
     rectangle_reset(&v->cbox);
@@ -1699,7 +1730,8 @@ size_t ass_outline_construct(void *key, void *value, void *priv)
     if (v->cbox.x_min > v->cbox.x_max || v->cbox.y_min > v->cbox.y_max)
         v->cbox.x_min = v->cbox.y_min = v->cbox.x_max = v->cbox.y_max = 0;
     v->valid = true;
-    return 1;
+    return base_size + outline_bytes(&v->outline[0]) + outline_bytes(&v->outline[1]) +
+           (outline_key->type == OUTLINE_DRAWING ? outline_key->u.drawing.text.len : 0);
 }
 
 /**
@@ -3396,7 +3428,8 @@ static void render_and_combine_glyphs(RenderContext *state,
                 flags |= FILTER_NONZERO_BORDER;
             uint32_t shad_c = info->c[3];
             ass_apply_fade(&shad_c, info->fade);
-            bool shadow_visible = _a(shad_c) != 0xFF ||
+            unsigned alpha_skip = render_priv->experimental_edges ? 0xFE : 0xFF;
+            bool shadow_visible = _a(shad_c) < alpha_skip ||
                 info->border_style == 3 || info->border_style == 4;
             if ((info->shadow_x || info->shadow_y) && shadow_visible)
                 flags |= FILTER_NONZERO_SHADOW;
@@ -3409,6 +3442,17 @@ static void render_and_combine_glyphs(RenderContext *state,
             if (!(flags & FILTER_NONZERO_BORDER) &&
                 !(flags & FILTER_FILL_IN_SHADOW))
                 flags &= ~FILTER_NONZERO_SHADOW;
+            // Skip stroking and rasterizing completely transparent borders when
+            // they neither cast a shadow nor suppress fill blurring.
+            if ((flags & FILTER_NONZERO_BORDER) &&
+                !(flags & FILTER_NONZERO_SHADOW) &&
+                info->border_style != 3 && info->border_style != 4 &&
+                info->blur == 0.0 && info->be == 0) {
+                uint32_t bord_c = info->c[2];
+                ass_apply_fade(&bord_c, info->fade);
+                if (_a(bord_c) >= alpha_skip)
+                    flags &= ~FILTER_NONZERO_BORDER;
+            }
             if ((flags & FILTER_NONZERO_BORDER &&
                  _a(info->c[0]) == 0 &&
                  _a(info->c[1]) == 0 &&
@@ -3546,15 +3590,21 @@ static void render_and_combine_glyphs(RenderContext *state,
             key.bitmaps = info->bitmaps;
         }
         set_composite_viewport(state, info, &key);
-        CompositeHashValue *val = ass_cache_find(render_priv->cache.composite_cache, &key);
-        if (val) {
-            free(info->bitmaps);
-        } else {
+        int fl = key.filter.flags;
+        bool try_shadow_base = (fl & FILTER_NONZERO_SHADOW) &&
+            !(fl & FILTER_BORDER_STYLE_3) &&
+            (restore_blur(key.filter.blur_x) >= 1.5 ||
+             restore_blur(key.filter.blur_y) >= 1.5);
+        CompositeHashValue *val;
+        if (!try_shadow_base) {
             struct composite_construct_ctx ctx = { render_priv, NULL };
-            int fl = key.filter.flags;
-            if ((fl & FILTER_NONZERO_SHADOW) && !(fl & FILTER_BORDER_STYLE_3) &&
-                (restore_blur(key.filter.blur_x) >= 1.5 ||
-                 restore_blur(key.filter.blur_y) >= 1.5)) {
+            val = ass_cache_get(render_priv->cache.composite_cache, &key, &ctx);
+        } else {
+            val = ass_cache_find(render_priv->cache.composite_cache, &key);
+            if (val) {
+                free(info->bitmaps);
+            } else {
+                struct composite_construct_ctx ctx = { render_priv, NULL };
                 CompositeHashKey base_key = key;
                 base_key.filter.flags = fl & ~(FILTER_NONZERO_SHADOW | FILTER_FILL_IN_SHADOW);
                 if (fl & FILTER_FILL_IN_SHADOW)
@@ -3577,8 +3627,8 @@ static void render_and_combine_glyphs(RenderContext *state,
                                                  &base_key, &base_ctx);
                     }
                 }
+                val = ass_cache_get(render_priv->cache.composite_cache, &key, &ctx);
             }
-            val = ass_cache_get(render_priv->cache.composite_cache, &key, &ctx);
         }
         if (!val)
             continue;
@@ -4204,7 +4254,8 @@ render_event(RenderContext *state, ASS_Event *event,
     wrap_lines_smart(state, max_text_width);
 
     // depends on glyph x coordinates being monotonous within runs, so it should be done before reorder
-    ass_process_karaoke_effects(state);
+    if (state->has_karaoke)
+        ass_process_karaoke_effects(state);
 
     reorder_text(state);
 
@@ -4331,6 +4382,14 @@ render_event(RenderContext *state, ASS_Event *event,
 
         state->clip_y0 = FFMAX(state->clip_y0, y0);
         state->clip_y1 = FFMIN(state->clip_y1, y1);
+    }
+
+    if (!state->clip_mode && !state->detect_collisions &&
+        state->border_style != 4 &&
+        (state->clip_x0 >= state->clip_x1 || state->clip_y0 >= state->clip_y1)) {
+        ass_shaper_cleanup(state->shaper, text_info);
+        free_render_context(state);
+        return false;
     }
 
     calculate_rotation_params(state, &bbox, device_x, device_y);
@@ -4542,7 +4601,7 @@ ass_render_event(RenderContext *state, ASS_Event *event,
         key_until = known->plateau_until;
     } else if (known && known->untimed_text == event->Text &&
                known->untimed_look == render_priv->look_generation &&
-               (!event->Effect || !event->Effect[0])) {
+               !ass_effect_is_transition(event->Effect)) {
         text_len = known->untimed_text_len;
     } else if (event_has_timed_hint(event, &text_len)) {
         bool ok = render_event(state, event, event_images);
@@ -4583,7 +4642,7 @@ ass_render_event(RenderContext *state, ASS_Event *event,
                 update_timed_plateau_hint(render_priv, event, state);
             return ok;
         }
-    } else if (c.rendered && (!event->Effect || !event->Effect[0]) &&
+    } else if (c.rendered && !ass_effect_is_transition(event->Effect) &&
                (known || text_len >= 64)) {
         if (!known) {
             known = event->render_priv = calloc(1, sizeof(ASS_RenderPriv));
@@ -4677,6 +4736,15 @@ static void effective_cache_budgets(ASS_Renderer *priv, CacheStore *cache,
 static size_t event_pool_cache_lanes(const ASS_Renderer *priv);
 #endif
 
+static inline size_t outline_cache_byte_limit(size_t glyph_max)
+{
+    if (!glyph_max)
+        return 0;
+    if (glyph_max >= OUTLINE_CACHE_MAX_BYTES / 2048)
+        return OUTLINE_CACHE_MAX_BYTES;
+    return glyph_max * 2048;
+}
+
 /**
  * \brief Check cache limits and reset cache if they are exceeded
  */
@@ -4686,9 +4754,10 @@ static void check_cache_limits(ASS_Renderer *priv, CacheStore *cache)
     effective_cache_budgets(priv, cache, 0, true, &bitmap_max, &composite_max);
     size_t bitmap_floor = BITMAP_CACHE_WARM_FLOOR;
     size_t composite_floor = COMPOSITE_CACHE_WARM_FLOOR;
+    size_t outline_max = outline_cache_byte_limit(cache->glyph_max);
     size_t outline_floor = OUTLINE_CACHE_WARM_FLOOR;
     size_t shape_max = cache->glyph_max ? SHAPE_CACHE_MAX_SIZE : 0;
-    size_t metrics_floor = 512;
+    size_t metrics_floor = 2048;
 #ifdef ASS_EVENT_THREADS
     size_t lanes = event_pool_cache_lanes(priv);
     if (lanes > 1) {
@@ -4705,9 +4774,9 @@ static void check_cache_limits(ASS_Renderer *priv, CacheStore *cache)
                         STALE_CACHE_FRAMES);
     ass_cache_cut_stale(cache->bitmap_cache, bitmap_max, bitmap_floor,
                         STALE_CACHE_FRAMES);
-    ass_cache_cut_stale(cache->outline_cache, cache->glyph_max, outline_floor,
+    ass_cache_cut_stale(cache->outline_cache, outline_max, outline_floor,
                         STALE_CACHE_FRAMES);
-    ass_cache_cut_stale(cache->shape_cache, shape_max, shape_max / 8,
+    ass_cache_cut_stale(cache->shape_cache, shape_max, shape_max / 2,
                         STALE_CACHE_FRAMES);
     ass_cache_cut_stale(cache->metrics_cache, cache->glyph_max, metrics_floor,
                         STALE_CACHE_FRAMES);
@@ -5687,16 +5756,40 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
     *serial_active = -1;
     if (priv->custom_font_provider)
         goto serial;
-    for (int i = 0; i < track->n_events; i++) {
-        ASS_Event *event = track->events + i;
-        if (event->Start <= now && now < event->Start + event->Duration) {
-            if (event_in_transparent_plateau(priv, event, now))
+    ass_track_update_event_index(track);
+    ASS_ParserPriv *pp = track->parser_priv;
+    if (pp && pp->block_indexed_events == track->n_events && track->n_events >= 256) {
+        int n_blocks = (track->n_events + ASS_EVENT_BLOCK_SIZE - 1) >> ASS_EVENT_BLOCK_SHIFT;
+        for (int b = 0; b < n_blocks; b++) {
+            if (now < pp->block_min_start[b] || now >= pp->block_max_end[b])
                 continue;
-            if (pool && active < pool->capacity)
-                pool->events[active] = (EventTask) {i, 0, 0};
-            if (active < serial_cap)
-                serial_events[active] = i;
-            active++;
+            int i0 = b << ASS_EVENT_BLOCK_SHIFT;
+            int i1 = FFMIN(i0 + ASS_EVENT_BLOCK_SIZE, track->n_events);
+            for (int i = i0; i < i1; i++) {
+                ASS_Event *event = track->events + i;
+                if (event->Start <= now && now < event->Start + event->Duration) {
+                    if (event_in_transparent_plateau(priv, event, now))
+                        continue;
+                    if (pool && active < pool->capacity)
+                        pool->events[active] = (EventTask) {i, 0, 0};
+                    if (active < serial_cap)
+                        serial_events[active] = i;
+                    active++;
+                }
+            }
+        }
+    } else {
+        for (int i = 0; i < track->n_events; i++) {
+            ASS_Event *event = track->events + i;
+            if (event->Start <= now && now < event->Start + event->Duration) {
+                if (event_in_transparent_plateau(priv, event, now))
+                    continue;
+                if (pool && active < pool->capacity)
+                    pool->events[active] = (EventTask) {i, 0, 0};
+                if (active < serial_cap)
+                    serial_events[active] = i;
+                active++;
+            }
         }
     }
     priv->last_active_events = active;
@@ -5757,12 +5850,30 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
     }
     if (!collected) {
         int index = 0;
-        for (int i = 0; i < track->n_events; i++) {
-            ASS_Event *event = track->events + i;
-            if (event->Start <= now && now < event->Start + event->Duration) {
-                if (event_in_transparent_plateau(priv, event, now))
+        if (pp && pp->block_indexed_events == track->n_events && track->n_events >= 256) {
+            int n_blocks = (track->n_events + ASS_EVENT_BLOCK_SIZE - 1) >> ASS_EVENT_BLOCK_SHIFT;
+            for (int b = 0; b < n_blocks; b++) {
+                if (now < pp->block_min_start[b] || now >= pp->block_max_end[b])
                     continue;
-                pool->events[index++] = (EventTask) {i, 0, 0};
+                int i0 = b << ASS_EVENT_BLOCK_SHIFT;
+                int i1 = FFMIN(i0 + ASS_EVENT_BLOCK_SIZE, track->n_events);
+                for (int i = i0; i < i1; i++) {
+                    ASS_Event *event = track->events + i;
+                    if (event->Start <= now && now < event->Start + event->Duration) {
+                        if (event_in_transparent_plateau(priv, event, now))
+                            continue;
+                        pool->events[index++] = (EventTask) {i, 0, 0};
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < track->n_events; i++) {
+                ASS_Event *event = track->events + i;
+                if (event->Start <= now && now < event->Start + event->Duration) {
+                    if (event_in_transparent_plateau(priv, event, now))
+                        continue;
+                    pool->events[index++] = (EventTask) {i, 0, 0};
+                }
             }
         }
     }
@@ -5971,7 +6082,8 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
     if (!was_split) {
         ass_cache_cut(pool->owner->cache.composite_cache, pool->owner->cache.composite_max_size);
         ass_cache_cut(pool->owner->cache.bitmap_cache, pool->owner->cache.bitmap_max_size);
-        ass_cache_cut(pool->owner->cache.outline_cache, pool->owner->cache.glyph_max);
+        ass_cache_cut(pool->owner->cache.outline_cache,
+                      outline_cache_byte_limit(pool->owner->cache.glyph_max));
     }
     pthread_mutex_lock(&pool->lock);
     pool->job_kind = JOB_EVENTS;
@@ -6413,20 +6525,50 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
             }
         } else
 #endif
-        for (int i = 0; i < track->n_events; i++) {
-            ASS_Event *event = track->events + i;
-            if ((event->Start <= now)
-                && (now < (event->Start + event->Duration))) {
-                if (event_in_transparent_plateau(priv, event, now))
-                    continue;
-                if (cnt >= priv->eimg_size) {
-                    priv->eimg_size += 100;
-                    priv->eimg =
-                        realloc(priv->eimg,
-                                priv->eimg_size * sizeof(EventImages));
+        {
+            ass_track_update_event_index(track);
+            ASS_ParserPriv *pp = track->parser_priv;
+            if (pp && pp->block_indexed_events == track->n_events && track->n_events >= 256) {
+                int n_blocks = (track->n_events + ASS_EVENT_BLOCK_SIZE - 1) >> ASS_EVENT_BLOCK_SHIFT;
+                for (int b = 0; b < n_blocks; b++) {
+                    if (now < pp->block_min_start[b] || now >= pp->block_max_end[b])
+                        continue;
+                    int i0 = b << ASS_EVENT_BLOCK_SHIFT;
+                    int i1 = FFMIN(i0 + ASS_EVENT_BLOCK_SIZE, track->n_events);
+                    for (int i = i0; i < i1; i++) {
+                        ASS_Event *event = track->events + i;
+                        if ((event->Start <= now)
+                            && (now < (event->Start + event->Duration))) {
+                            if (event_in_transparent_plateau(priv, event, now))
+                                continue;
+                            if (cnt >= priv->eimg_size) {
+                                priv->eimg_size += 100;
+                                priv->eimg =
+                                    realloc(priv->eimg,
+                                            priv->eimg_size * sizeof(EventImages));
+                            }
+                            if (ass_render_event(&priv->state, event, priv->eimg + cnt))
+                                cnt++;
+                        }
+                    }
                 }
-                if (ass_render_event(&priv->state, event, priv->eimg + cnt))
-                    cnt++;
+            } else {
+                for (int i = 0; i < track->n_events; i++) {
+                    ASS_Event *event = track->events + i;
+                    if ((event->Start <= now)
+                        && (now < (event->Start + event->Duration))) {
+                        if (event_in_transparent_plateau(priv, event, now))
+                            continue;
+                        if (cnt >= priv->eimg_size) {
+                            priv->eimg_size += 100;
+                            priv->eimg =
+                                realloc(priv->eimg,
+                                        priv->eimg_size * sizeof(EventImages));
+                        }
+                        if (ass_render_event(&priv->state, event, priv->eimg + cnt))
+                            cnt++;
+                    }
+                }
             }
         }
     }

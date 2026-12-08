@@ -49,6 +49,9 @@ typedef enum {
     // max 32 enumerators
 } ScriptInfo;
 
+#define ASS_EVENT_BLOCK_SHIFT 6
+#define ASS_EVENT_BLOCK_SIZE (1 << ASS_EVENT_BLOCK_SHIFT)
+
 struct parser_priv {
     ParserState state;
     char *fontname;
@@ -68,6 +71,19 @@ struct parser_priv {
 
     long long prune_delay;
     long long prune_next_ts;
+
+    // Precompiled event_format column descriptors
+    uint8_t *event_fmt_fields;
+    int event_fmt_count;
+    const char *event_fmt_src;
+
+    // 64-event block min(Start)/max(Start+Duration) time index
+    long long *block_min_start;
+    long long *block_max_end;
+    int block_cap;
+    int block_indexed_events; // == track->n_events when valid, -1 when dirty
 };
+
+void ass_track_update_event_index(ASS_Track *track);
 
 #endif /* LIBASS_PRIV_H */

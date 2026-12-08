@@ -254,26 +254,52 @@ static bool parse_vector_clip(RenderContext *state,
     return true;
 }
 
-static int32_t parse_alpha_tag(char *str)
-{
-    int32_t alpha = 0;
+static const int8_t hex_digit_lut[256] = {
+    ['0'] = 0,  ['1'] = 1,  ['2'] = 2,  ['3'] = 3,  ['4'] = 4,
+    ['5'] = 5,  ['6'] = 6,  ['7'] = 7,  ['8'] = 8,  ['9'] = 9,
+    ['A'] = 10, ['B'] = 11, ['C'] = 12, ['D'] = 13, ['E'] = 14, ['F'] = 15,
+    ['a'] = 10, ['b'] = 11, ['c'] = 12, ['d'] = 13, ['e'] = 14, ['f'] = 15,
+};
 
+static inline int32_t parse_hex_fast(char *str)
+{
     while (*str == '&' || *str == 'H')
         ++str;
-
-    mystrtoi32(&str, 16, &alpha);
-    return alpha;
+    unsigned char c0 = (unsigned char) str[0];
+    if ((c0 >= '0' && c0 <= '9') || (c0 >= 'A' && c0 <= 'F') || (c0 >= 'a' && c0 <= 'f')) {
+        // Check for "0x"/"0X" prefix or >7 hex digits (signed 32-bit overflow edge).
+        if (c0 == '0' && (str[1] == 'x' || str[1] == 'X'))
+            goto slow;
+        uint32_t val = (uint32_t) hex_digit_lut[c0];
+        const char *p = str + 1;
+        int ndigits = 1;
+        for (;;) {
+            unsigned char c = (unsigned char) *p;
+            if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')))
+                return (int32_t) val;
+            if (ndigits >= 7)
+                goto slow;
+            val = (val << 4) | (uint32_t) hex_digit_lut[c];
+            p++;
+            ndigits++;
+        }
+    }
+slow:
+    {
+        int32_t out = 0;
+        mystrtoi32(&str, 16, &out);
+        return out;
+    }
 }
 
-static uint32_t parse_color_tag(char *str)
+static inline int32_t parse_alpha_tag(char *str)
 {
-    int32_t color = 0;
+    return parse_hex_fast(str);
+}
 
-    while (*str == '&' || *str == 'H')
-        ++str;
-
-    mystrtoi32(&str, 16, &color);
-    return ass_bswap32((uint32_t) color);
+static inline uint32_t parse_color_tag(char *str)
+{
+    return ass_bswap32((uint32_t) parse_hex_fast(str));
 }
 
 /**
@@ -514,191 +540,209 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             }
             break;
         case 'f':
-            if (tag("fscx")) {
-                if (nargs) {
-                    if (pwr != 0.0 || state->scale_x < 0) {
-                        double val = argtod(*args) / 100;
-                        val = state->scale_x * (1 - pwr) + val * pwr;
-                        state->scale_x = (val < 0) ? 0 : val;
-                    }
-                } else
+            switch (p[1]) {
+            case 's':
+                if (tag("fscx")) {
+                    if (nargs) {
+                        if (pwr != 0.0 || state->scale_x < 0) {
+                            double val = argtod(*args) / 100;
+                            val = state->scale_x * (1 - pwr) + val * pwr;
+                            state->scale_x = (val < 0) ? 0 : val;
+                        }
+                    } else
+                        state->scale_x = state->style->ScaleX;
+                } else if (tag("fscy")) {
+                    if (nargs) {
+                        if (pwr != 0.0 || state->scale_y < 0) {
+                            double val = argtod(*args) / 100;
+                            val = state->scale_y * (1 - pwr) + val * pwr;
+                            state->scale_y = (val < 0) ? 0 : val;
+                        }
+                    } else
+                        state->scale_y = state->style->ScaleY;
+                } else if (tag("fsc")) {
                     state->scale_x = state->style->ScaleX;
-            } else if (tag("fscy")) {
-                if (nargs) {
-                    if (pwr != 0.0 || state->scale_y < 0) {
-                        double val = argtod(*args) / 100;
-                        val = state->scale_y * (1 - pwr) + val * pwr;
-                        state->scale_y = (val < 0) ? 0 : val;
-                    }
-                } else
                     state->scale_y = state->style->ScaleY;
-            } else if (tag("fsc")) {
-                state->scale_x = state->style->ScaleX;
-                state->scale_y = state->style->ScaleY;
-            } else if (tag("fsp")) {
-                if (nargs) {
-                    if (pwr != 0.0) {
-                        double val = argtod(*args);
-                        state->hspacing =
-                            state->hspacing * (1 - pwr) + val * pwr;
-                    }
-                } else
-                    state->hspacing = state->style->Spacing;
-            } else if (tag("fs")) {
-                if (nargs) {
-                    if (pwr != 0.0 || state->font_size <= 0) {
-                        double val = argtod(*args);
-                        if (*args->start == '+' || *args->start == '-')
-                            val = state->font_size * (1 + pwr * val / 10);
-                        else
-                            val = state->font_size * (1 - pwr) + val * pwr;
-                        if (val <= 0)
-                            val = state->style->FontSize;
-                        state->font_size = val;
-                    }
-                } else
-                    state->font_size = state->style->FontSize;
-            } else if (tag("frx")) {
-                if (nargs) {
-                    if (pwr != 0.0) {
-                        double val = argtod(*args);
-                        state->frx =
-                            val * pwr + state->frx * (1 - pwr);
-                    }
-                } else
-                    state->frx = 0.;
-            } else if (tag("fry")) {
-                if (nargs) {
-                    if (pwr != 0.0) {
-                        double val = argtod(*args);
-                        state->fry =
-                            val * pwr + state->fry * (1 - pwr);
-                    }
-                } else
-                    state->fry = 0.;
-            } else if (tag("frz") || tag("fr")) {
-                if (nargs) {
-                    if (pwr != 0.0) {
-                        double val = argtod(*args);
-                        state->frz =
-                            val * pwr + state->frz * (1 - pwr);
-                    }
-                } else
-                    state->frz = state->style->Angle;
-            } else if (complex_tag("fade") || complex_tag("fad")) {
-                state->timed = true;
-                int32_t a1, a2, a3;
-                int32_t t1, t2, t3, t4;
-                if (nargs == 2) {
-                    // 2-argument version (\fad, according to specs)
-                    a1 = 0xFF;
-                    a2 = 0;
-                    a3 = 0xFF;
-                    t1 = -1;
-                    t2 = argtoi32(args[0]);
-                    t3 = argtoi32(args[1]);
-                    t4 = -1;
-                } else if (nargs == 7) {
-                    // 7-argument version (\fade)
-                    a1 = argtoi32(args[0]);
-                    a2 = argtoi32(args[1]);
-                    a3 = argtoi32(args[2]);
-                    t1 = argtoi32(args[3]);
-                    t2 = argtoi32(args[4]);
-                    t3 = argtoi32(args[5]);
-                    t4 = argtoi32(args[6]);
-                } else
-                    continue;
-                if (t1 == -1 && t4 == -1) {
-                    t1 = 0;
-                    t4 = state->event->Duration;
-                    t3 = (uint32_t) t4 - t3;
+                } else if (tag("fsp")) {
+                    if (nargs) {
+                        if (pwr != 0.0) {
+                            double val = argtod(*args);
+                            state->hspacing =
+                                state->hspacing * (1 - pwr) + val * pwr;
+                        }
+                    } else
+                        state->hspacing = state->style->Spacing;
+                } else if (tag("fs")) {
+                    if (nargs) {
+                        if (pwr != 0.0 || state->font_size <= 0) {
+                            double val = argtod(*args);
+                            if (*args->start == '+' || *args->start == '-')
+                                val = state->font_size * (1 + pwr * val / 10);
+                            else
+                                val = state->font_size * (1 - pwr) + val * pwr;
+                            if (val <= 0)
+                                val = state->style->FontSize;
+                            state->font_size = val;
+                        }
+                    } else
+                        state->font_size = state->style->FontSize;
                 }
-                if ((state->parsed_tags & PARSED_FADE) == 0) {
-                    long long rel = render_priv->time - state->event->Start;
-                    state->fade =
-                        interpolate_alpha(rel, t1, t2,
-                                t3, t4, a1, a2, a3);
-                    state->parsed_tags |= PARSED_FADE;
-                    if (t1 <= t2 && t2 <= t3 && t3 <= t4) {
-                        if (rel < t1) {
-                            state->plateau_until = FFMIN(state->plateau_until, (long long) t1);
-                            state->alpha_plateau_until = FFMIN(state->alpha_plateau_until, (long long) t1);
-                        } else if (rel < t2) {
-                            if (a1 != a2) {
-                                state->plateau_valid = false;
-                                state->plateau_active_end = FFMAX(state->plateau_active_end, (long long) t2);
-                                state->alpha_plateau_valid = false;
-                                state->alpha_active_end = FFMAX(state->alpha_active_end, (long long) t2);
+                break;
+            case 'r':
+                if (tag("frx")) {
+                    if (nargs) {
+                        if (pwr != 0.0) {
+                            double val = argtod(*args);
+                            state->frx =
+                                val * pwr + state->frx * (1 - pwr);
+                        }
+                    } else
+                        state->frx = 0.;
+                } else if (tag("fry")) {
+                    if (nargs) {
+                        if (pwr != 0.0) {
+                            double val = argtod(*args);
+                            state->fry =
+                                val * pwr + state->fry * (1 - pwr);
+                        }
+                    } else
+                        state->fry = 0.;
+                } else if (tag("frz") || tag("fr")) {
+                    if (nargs) {
+                        if (pwr != 0.0) {
+                            double val = argtod(*args);
+                            state->frz =
+                                val * pwr + state->frz * (1 - pwr);
+                        }
+                    } else
+                        state->frz = state->style->Angle;
+                }
+                break;
+            case 'a':
+                if (complex_tag("fade") || complex_tag("fad")) {
+                    state->timed = true;
+                    int32_t a1, a2, a3;
+                    int32_t t1, t2, t3, t4;
+                    if (nargs == 2) {
+                        // 2-argument version (\fad, according to specs)
+                        a1 = 0xFF;
+                        a2 = 0;
+                        a3 = 0xFF;
+                        t1 = -1;
+                        t2 = argtoi32(args[0]);
+                        t3 = argtoi32(args[1]);
+                        t4 = -1;
+                    } else if (nargs == 7) {
+                        // 7-argument version (\fade)
+                        a1 = argtoi32(args[0]);
+                        a2 = argtoi32(args[1]);
+                        a3 = argtoi32(args[2]);
+                        t1 = argtoi32(args[3]);
+                        t2 = argtoi32(args[4]);
+                        t3 = argtoi32(args[5]);
+                        t4 = argtoi32(args[6]);
+                    } else
+                        continue;
+                    if (t1 == -1 && t4 == -1) {
+                        t1 = 0;
+                        t4 = state->event->Duration;
+                        t3 = (uint32_t) t4 - t3;
+                    }
+                    if ((state->parsed_tags & PARSED_FADE) == 0) {
+                        long long rel = render_priv->time - state->event->Start;
+                        state->fade =
+                            interpolate_alpha(rel, t1, t2,
+                                    t3, t4, a1, a2, a3);
+                        state->parsed_tags |= PARSED_FADE;
+                        if (t1 <= t2 && t2 <= t3 && t3 <= t4) {
+                            if (rel < t1) {
+                                state->plateau_until = FFMIN(state->plateau_until, (long long) t1);
+                                state->alpha_plateau_until = FFMIN(state->alpha_plateau_until, (long long) t1);
+                            } else if (rel < t2) {
+                                if (a1 != a2) {
+                                    state->plateau_valid = false;
+                                    state->plateau_active_end = FFMAX(state->plateau_active_end, (long long) t2);
+                                    state->alpha_plateau_valid = false;
+                                    state->alpha_active_end = FFMAX(state->alpha_active_end, (long long) t2);
+                                } else {
+                                    state->plateau_from = FFMAX(state->plateau_from, (long long) t1);
+                                    state->plateau_until = FFMIN(state->plateau_until, (long long) t2);
+                                    state->alpha_plateau_from = FFMAX(state->alpha_plateau_from, (long long) t1);
+                                    state->alpha_plateau_until = FFMIN(state->alpha_plateau_until, (long long) t2);
+                                }
+                            } else if (rel < t3) {
+                                state->plateau_from = FFMAX(state->plateau_from, (long long) t2);
+                                state->plateau_until = FFMIN(state->plateau_until, (long long) t3);
+                                state->alpha_plateau_from = FFMAX(state->alpha_plateau_from, (long long) t2);
+                                state->alpha_plateau_until = FFMIN(state->alpha_plateau_until, (long long) t3);
+                            } else if (rel < t4) {
+                                if (a2 != a3) {
+                                    state->plateau_valid = false;
+                                    state->plateau_active_end = FFMAX(state->plateau_active_end, (long long) t4);
+                                    state->alpha_plateau_valid = false;
+                                    state->alpha_active_end = FFMAX(state->alpha_active_end, (long long) t4);
+                                } else {
+                                    state->plateau_from = FFMAX(state->plateau_from, (long long) t3);
+                                    state->plateau_until = FFMIN(state->plateau_until, (long long) t4);
+                                    state->alpha_plateau_from = FFMAX(state->alpha_plateau_from, (long long) t3);
+                                    state->alpha_plateau_until = FFMIN(state->alpha_plateau_until, (long long) t4);
+                                }
                             } else {
-                                state->plateau_from = FFMAX(state->plateau_from, (long long) t1);
-                                state->plateau_until = FFMIN(state->plateau_until, (long long) t2);
-                                state->alpha_plateau_from = FFMAX(state->alpha_plateau_from, (long long) t1);
-                                state->alpha_plateau_until = FFMIN(state->alpha_plateau_until, (long long) t2);
-                            }
-                        } else if (rel < t3) {
-                            state->plateau_from = FFMAX(state->plateau_from, (long long) t2);
-                            state->plateau_until = FFMIN(state->plateau_until, (long long) t3);
-                            state->alpha_plateau_from = FFMAX(state->alpha_plateau_from, (long long) t2);
-                            state->alpha_plateau_until = FFMIN(state->alpha_plateau_until, (long long) t3);
-                        } else if (rel < t4) {
-                            if (a2 != a3) {
-                                state->plateau_valid = false;
-                                state->plateau_active_end = FFMAX(state->plateau_active_end, (long long) t4);
-                                state->alpha_plateau_valid = false;
-                                state->alpha_active_end = FFMAX(state->alpha_active_end, (long long) t4);
-                            } else {
-                                state->plateau_from = FFMAX(state->plateau_from, (long long) t3);
-                                state->plateau_until = FFMIN(state->plateau_until, (long long) t4);
-                                state->alpha_plateau_from = FFMAX(state->alpha_plateau_from, (long long) t3);
-                                state->alpha_plateau_until = FFMIN(state->alpha_plateau_until, (long long) t4);
+                                state->plateau_from = FFMAX(state->plateau_from, (long long) t4);
+                                state->alpha_plateau_from = FFMAX(state->alpha_plateau_from, (long long) t4);
                             }
                         } else {
-                            state->plateau_from = FFMAX(state->plateau_from, (long long) t4);
-                            state->alpha_plateau_from = FFMAX(state->alpha_plateau_from, (long long) t4);
+                            state->plateau_valid = false;
+                            state->plateau_unbounded = true;
+                            state->alpha_plateau_valid = false;
                         }
+                    }
+                } else if (tag("fax")) {
+                    if (nargs) {
+                        if (pwr != 0.0) {
+                            double val = argtod(*args);
+                            state->fax =
+                                val * pwr + state->fax * (1 - pwr);
+                        }
+                    } else
+                        state->fax = 0.;
+                } else if (tag("fay")) {
+                    if (nargs) {
+                        if (pwr != 0.0) {
+                            double val = argtod(*args);
+                            state->fay =
+                                val * pwr + state->fay * (1 - pwr);
+                        }
+                    } else
+                        state->fay = 0.;
+                }
+                break;
+            case 'n':
+                if (tag("fn")) {
+                    char *start = args->start;
+                    if (nargs && strncmp(start, "0", args->end - start)) {
+                        skip_spaces(&start);
+                        state->family.str = start;
+                        state->family.len = args->end - start;
                     } else {
-                        state->plateau_valid = false;
-                        state->plateau_unbounded = true;
-                        state->alpha_plateau_valid = false;
+                        state->family.str = state->style->FontName;
+                        state->family.len = strlen(state->style->FontName);
                     }
+                    ass_update_font(state);
                 }
-            } else if (tag("fax")) {
-                if (nargs) {
-                    if (pwr != 0.0) {
-                        double val = argtod(*args);
-                        state->fax =
-                            val * pwr + state->fax * (1 - pwr);
-                    }
-                } else
-                    state->fax = 0.;
-            } else if (tag("fay")) {
-                if (nargs) {
-                    if (pwr != 0.0) {
-                        double val = argtod(*args);
-                        state->fay =
-                            val * pwr + state->fay * (1 - pwr);
-                    }
-                } else
-                    state->fay = 0.;
-            } else if (tag("fn")) {
-                char *start = args->start;
-                if (nargs && strncmp(start, "0", args->end - start)) {
-                    skip_spaces(&start);
-                    state->family.str = start;
-                    state->family.len = args->end - start;
-                } else {
-                    state->family.str = state->style->FontName;
-                    state->family.len = strlen(state->style->FontName);
+                break;
+            case 'e':
+                if (tag("fe")) {
+                    int32_t val;
+                    if (nargs)
+                        val = argtoi32(*args);
+                    else
+                        val = state->style->Encoding;
+                    state->font_encoding = val;
                 }
-                ass_update_font(state);
-            } else if (tag("fe")) {
-                int32_t val;
-                if (nargs)
-                    val = argtoi32(*args);
-                else
-                    val = state->style->Encoding;
-                state->font_encoding = val;
+                break;
+            default:
+                break;
             }
             break;
         case 'i':
@@ -1031,89 +1075,44 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             }
             break;
         case '1':
-            if (tag("1c")) {
-                if (nargs) {
-                    if (pwr != 0.0) {
-                        uint32_t val = parse_color_tag(args->start);
-                        change_color(&state->c[0], val, pwr);
-                    }
-                } else
-                    change_color(&state->c[0],
-                                 state->style->PrimaryColour, 1);
-            } else if (tag("1a")) {
-                if (nargs) {
-                    if (pwr != 0.0) {
-                        uint32_t val = parse_alpha_tag(args->start);
-                        change_alpha(&state->c[0], val, pwr);
-                    }
-                } else
-                    change_alpha(&state->c[0],
-                                 _a(state->style->PrimaryColour), 1);
-            }
-            break;
         case '2':
-            if (tag("2c")) {
-                if (nargs) {
-                    if (pwr != 0.0) {
-                        uint32_t val = parse_color_tag(args->start);
-                        change_color(&state->c[1], val, pwr);
-                    }
-                } else
-                    change_color(&state->c[1],
-                                 state->style->SecondaryColour, 1);
-            } else if (tag("2a")) {
-                if (nargs) {
-                    if (pwr != 0.0) {
-                        uint32_t val = parse_alpha_tag(args->start);
-                        change_alpha(&state->c[1], val, pwr);
-                    }
-                } else
-                    change_alpha(&state->c[1],
-                                 _a(state->style->SecondaryColour), 1);
-            }
-            break;
         case '3':
-            if (tag("3c")) {
-                if (nargs) {
-                    if (pwr != 0.0) {
-                        uint32_t val = parse_color_tag(args->start);
-                        change_color(&state->c[2], val, pwr);
+        case '4': {
+            int idx = *p - '1';
+            if (p + 1 < name_end && (p[1] == 'c' || p[1] == 'a')) {
+                bool is_color = (p[1] == 'c');
+                p += 2;
+                push_arg(args, &nargs, p, name_end);
+                if (is_color) {
+                    if (nargs) {
+                        if (pwr != 0.0) {
+                            uint32_t val = parse_color_tag(args->start);
+                            change_color(&state->c[idx], val, pwr);
+                        }
+                    } else {
+                        uint32_t def_c = idx == 0 ? state->style->PrimaryColour :
+                                         idx == 1 ? state->style->SecondaryColour :
+                                         idx == 2 ? state->style->OutlineColour :
+                                                    state->style->BackColour;
+                        change_color(&state->c[idx], def_c, 1);
                     }
-                } else
-                    change_color(&state->c[2],
-                                 state->style->OutlineColour, 1);
-            } else if (tag("3a")) {
-                if (nargs) {
-                    if (pwr != 0.0) {
-                        uint32_t val = parse_alpha_tag(args->start);
-                        change_alpha(&state->c[2], val, pwr);
+                } else {
+                    if (nargs) {
+                        if (pwr != 0.0) {
+                            uint32_t val = parse_alpha_tag(args->start);
+                            change_alpha(&state->c[idx], val, pwr);
+                        }
+                    } else {
+                        uint32_t def_c = idx == 0 ? state->style->PrimaryColour :
+                                         idx == 1 ? state->style->SecondaryColour :
+                                         idx == 2 ? state->style->OutlineColour :
+                                                    state->style->BackColour;
+                        change_alpha(&state->c[idx], _a(def_c), 1);
                     }
-                } else
-                    change_alpha(&state->c[2],
-                                 _a(state->style->OutlineColour), 1);
+                }
             }
             break;
-        case '4':
-            if (tag("4c")) {
-                if (nargs) {
-                    if (pwr != 0.0) {
-                        uint32_t val = parse_color_tag(args->start);
-                        change_color(&state->c[3], val, pwr);
-                    }
-                } else
-                    change_color(&state->c[3],
-                                 state->style->BackColour, 1);
-            } else if (tag("4a")) {
-                if (nargs) {
-                    if (pwr != 0.0) {
-                        uint32_t val = parse_alpha_tag(args->start);
-                        change_alpha(&state->c[3], val, pwr);
-                    }
-                } else
-                    change_alpha(&state->c[3],
-                                 _a(state->style->BackColour), 1);
-            }
-            break;
+        }
         case 'r':
             if (tag("r")) {
                 if (nargs) {
@@ -1128,6 +1127,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
             if (tag("kt")) {
                 // v4++
                 state->timed = true;
+                state->has_karaoke = true;
                 state->plateau_valid = false;
                 state->plateau_unbounded = true;
                 double val = 0;
@@ -1138,6 +1138,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 state->reset_effect = true;
             } else if (tag("kf")) {
                 state->timed = true;
+                state->has_karaoke = true;
                 state->plateau_valid = false;
                 state->plateau_unbounded = true;
                 double val = 100;
@@ -1149,6 +1150,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 state->effect_timing = dtoi32(val * 10);
             } else if (tag("ko")) {
                 state->timed = true;
+                state->has_karaoke = true;
                 state->plateau_valid = false;
                 state->plateau_unbounded = true;
                 double val = 100;
@@ -1160,6 +1162,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
                 state->effect_timing = dtoi32(val * 10);
             } else if (tag("k")) {
                 state->timed = true;
+                state->has_karaoke = true;
                 state->plateau_valid = false;
                 state->plateau_unbounded = true;
                 double val = 100;
@@ -1174,6 +1177,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
         case 'K':
             if (tag("K")) {
                 state->timed = true;
+                state->has_karaoke = true;
                 state->plateau_valid = false;
                 state->plateau_unbounded = true;
                 double val = 100;
@@ -1246,6 +1250,11 @@ void ass_apply_transition_effects(RenderContext *state)
     char *p = event->Effect;
 
     if (!p || !*p)
+        return;
+
+    // Fast-reject non-transition Aegisub metadata tags (e.g. Effect="fx", "karaoke",
+    // "template") without calling strchr or formatting MSGL_DBG2 per event per frame.
+    if (p[0] != 'B' && p[0] != 'S')
         return;
 
     cnt = 0;

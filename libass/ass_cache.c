@@ -33,6 +33,9 @@
 
 // Always enable native-endian mode, since we don't care about cross-platform consistency of the hash
 #define WYHASH_LITTLE_ENDIAN 1
+#if UINTPTR_MAX == UINT32_MAX
+#define WYHASH_32BIT_MUM 1
+#endif
 #include "wyhash.h"
 
 // With wyhash any arbitrary 64 bit value will suffice
@@ -60,11 +63,51 @@ _Static_assert(sizeof(FilterDesc) == 4 * sizeof(int) + sizeof(ASS_Vector),
                "FilterDesc must have no padding");
 _Static_assert(sizeof(BitmapRef) == 2 * sizeof(Bitmap *) + 2 * sizeof(ASS_Vector),
                "BitmapRef must have no padding");
+_Static_assert(offsetof(FaceSizeMetricsHashKey, face_index) + sizeof(int) ==
+               sizeof(double) + sizeof(ASS_Font *) + sizeof(int),
+               "FaceSizeMetricsHashKey must have no interior padding");
+_Static_assert(offsetof(GlyphMetricsHashKey, glyph_index) + sizeof(int) ==
+               sizeof(double) + sizeof(ASS_Font *) + 2 * sizeof(int),
+               "GlyphMetricsHashKey must have no interior padding");
+_Static_assert(offsetof(GlyphHashKey, flags) + sizeof(unsigned) ==
+               sizeof(double) + sizeof(ASS_Font *) + 4 * sizeof(int) + sizeof(unsigned),
+               "GlyphHashKey must have no interior padding");
+_Static_assert(offsetof(EventHashKey, margin_v) + sizeof(int) ==
+               2 * sizeof(long long) + sizeof(uint32_t) + 4 * sizeof(int),
+               "EventHashKey prefix must have no interior padding");
 
 static ass_hashcode bitmap_hash(void *buf, ass_hashcode hval)
 {
     return ass_hash_buf(buf, offsetof(BitmapHashKey, clip_align) +
                         sizeof(((BitmapHashKey *) 0)->clip_align), hval);
+}
+
+static ass_hashcode face_size_metrics_hash(void *buf, ass_hashcode hval)
+{
+    return ass_hash_buf(buf, offsetof(FaceSizeMetricsHashKey, face_index) +
+                        sizeof(((FaceSizeMetricsHashKey *) 0)->face_index), hval);
+}
+
+static ass_hashcode glyph_metrics_hash(void *buf, ass_hashcode hval)
+{
+    return ass_hash_buf(buf, offsetof(GlyphMetricsHashKey, glyph_index) +
+                        sizeof(((GlyphMetricsHashKey *) 0)->glyph_index), hval);
+}
+
+static ass_hashcode glyph_hash(void *buf, ass_hashcode hval)
+{
+    return ass_hash_buf(buf, offsetof(GlyphHashKey, flags) +
+                        sizeof(((GlyphHashKey *) 0)->flags), hval);
+}
+
+static ass_hashcode event_hash(void *buf, ass_hashcode hval)
+{
+    EventHashKey *k = buf;
+    hval = ass_hash_buf(k, offsetof(EventHashKey, margin_v) + sizeof(k->margin_v), hval);
+    if (k->effect.len)
+        hval = ass_hash_buf(k->effect.str, k->effect.len, hval);
+    hval = ass_hash_buf(k->text.str, k->text.len, hval);
+    return hval;
 }
 
 static ass_hashcode border_hash(void *buf, ass_hashcode hval)
@@ -76,11 +119,6 @@ static ass_hashcode border_hash(void *buf, ass_hashcode hval)
 static ass_hashcode filter_hash(void *buf, ass_hashcode hval)
 {
     return ass_hash_buf(buf, sizeof(FilterDesc), hval);
-}
-
-static ass_hashcode bitmap_ref_hash(void *buf, ass_hashcode hval)
-{
-    return ass_hash_buf(buf, sizeof(BitmapRef), hval);
 }
 
 #define CREATE_COMPARISON_FUNCTIONS
@@ -160,10 +198,12 @@ static ass_hashcode composite_hash(void *key, ass_hashcode hval)
     CompositeHashKey *k = key;
     const BitmapRef *bitmaps = composite_bitmaps(k);
     hval = filter_hash(&k->filter, hval);
-    hval = ass_hash_buf(&k->viewport, sizeof(k->viewport), hval);
-    hval = ass_hash_buf(&k->viewport_align, sizeof(k->viewport_align), hval);
-    for (size_t i = 0; i < k->bitmap_count; i++)
-        hval = bitmap_ref_hash((void *) &bitmaps[i], hval);
+    if (k->viewport_align) {
+        hval = ass_hash_buf(&k->viewport, sizeof(k->viewport), hval);
+        hval = ass_hash_buf(&k->viewport_align, sizeof(k->viewport_align), hval);
+    }
+    if (k->bitmap_count)
+        hval = ass_hash_buf(bitmaps, k->bitmap_count * sizeof(BitmapRef), hval);
     return hval;
 }
 
@@ -171,19 +211,18 @@ static bool composite_compare(void *a, void *b)
 {
     CompositeHashKey *ak = a;
     CompositeHashKey *bk = b;
-    if (!filter_compare(&ak->filter, &bk->filter))
+    if (ak->bitmap_count != bk->bitmap_count ||
+        ak->viewport_align != bk->viewport_align)
         return false;
-    if (ak->bitmap_count != bk->bitmap_count)
+    if (memcmp(&ak->filter, &bk->filter, sizeof(ak->filter)))
         return false;
-    if (ak->viewport_align != bk->viewport_align ||
+    if (ak->viewport_align &&
         memcmp(&ak->viewport, &bk->viewport, sizeof(ak->viewport)))
         return false;
     const BitmapRef *ab = composite_bitmaps(ak);
     const BitmapRef *bb = composite_bitmaps(bk);
-    for (size_t i = 0; i < ak->bitmap_count; i++)
-        if (!bitmap_ref_compare((void *) &ab[i], (void *) &bb[i]))
-            return false;
-    return true;
+    return !ak->bitmap_count ||
+           !memcmp(ab, bb, ak->bitmap_count * sizeof(BitmapRef));
 }
 
 static bool composite_key_move(void *dst, void *src)
@@ -626,8 +665,7 @@ void *ass_cache_find(Cache *cache, void *key)
     while (item) {
         if (item->hash == ev_hash && desc->compare_func(key, (char *) item + key_offs)) {
             assert(item->size);
-            item->frame = cache->frame;
-            if (!item->queue_prev || item->queue_next) {
+            if (!item->queue_prev || (item->frame != cache->frame && item->queue_next)) {
                 if (item->queue_prev) {
                     item->queue_next->queue_prev = item->queue_prev;
                     *item->queue_prev = item->queue_next;
@@ -638,6 +676,7 @@ void *ass_cache_find(Cache *cache, void *key)
                 cache->queue_last = &item->queue_next;
                 item->queue_next = NULL;
             }
+            item->frame = cache->frame;
             return (char *) item + CACHE_ITEM_SIZE;
         }
         item = item->next;
@@ -660,8 +699,7 @@ void *ass_cache_get(Cache *cache, void *key, void *priv)
     while (item) {
         if (item->hash == ev_hash && desc->compare_func(key, (char *) item + key_offs)) {
             assert(item->size);
-            item->frame = cache->frame;
-            if (!item->queue_prev || item->queue_next) {
+            if (!item->queue_prev || (item->frame != cache->frame && item->queue_next)) {
                 if (item->queue_prev) {
                     item->queue_next->queue_prev = item->queue_prev;
                     *item->queue_prev = item->queue_next;
@@ -672,6 +710,7 @@ void *ass_cache_get(Cache *cache, void *key, void *priv)
                 cache->queue_last = &item->queue_next;
                 item->queue_next = NULL;
             }
+            item->frame = cache->frame;
             desc->key_move_func(NULL, key);
 
             return (char *) item + CACHE_ITEM_SIZE;
@@ -728,8 +767,7 @@ void ass_cache_use(void *value)
     Cache *cache = item->cache;
     if (!cache)
         return;
-    item->frame = cache->frame;
-    if (!item->queue_prev || item->queue_next) {
+    if (!item->queue_prev || (item->frame != cache->frame && item->queue_next)) {
         if (item->queue_prev) {
             item->queue_next->queue_prev = item->queue_prev;
             *item->queue_prev = item->queue_next;
@@ -740,6 +778,7 @@ void ass_cache_use(void *value)
         cache->queue_last = &item->queue_next;
         item->queue_next = NULL;
     }
+    item->frame = cache->frame;
 }
 
 bool ass_cache_watch_returns(Cache *cache, unsigned slots_log2)

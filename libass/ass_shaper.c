@@ -45,12 +45,17 @@ enum {
     WHOLE_TEXT_LAYOUT_EXPLICIT,
 };
 
-#define SHAPER_FONT_CACHE_SIZE 8
-#define SINGLE_GLYPH_CACHE_SIZE 256
+#define SHAPER_FONT_CACHE_SIZE 16
+#define SINGLE_GLYPH_CACHE_SIZE 512
+
+struct ass_shaper_metrics_data;
 
 typedef struct {
     hb_font_t *hb_font;
-    FaceSizeMetricsHashKey key;
+    struct ass_shaper_metrics_data *metrics;
+    ASS_Font *font;
+    int face_index;
+    double size;
     hb_shape_plan_t *plan;
     hb_segment_properties_t props;
     hb_feature_t features[NUM_FEATURES];
@@ -59,6 +64,7 @@ typedef struct {
 typedef struct {
     uint64_t font_uid;
     uint64_t font_size_bits;
+    const void *charmap;
     uint32_t symbol;
     hb_script_t script;
     hb_language_t language;
@@ -88,6 +94,17 @@ struct ass_shaper {
     hb_feature_t features[NUM_FEATURES];
     hb_language_t language;
 
+    // Pre-interned common HarfBuzz languages (avoids global mutex per run)
+    hb_language_t lang_default;
+    hb_language_t lang_en;
+    hb_language_t lang_ja;
+    hb_language_t lang_ar;
+    hb_language_t lang_ko;
+    hb_language_t lang_ru;
+    hb_language_t lang_he;
+    hb_language_t lang_el;
+    hb_language_t lang_th;
+
     // Glyph and face-size metrics caches, to speed up shaping
     Cache *face_size_metrics_cache;
     Cache *metrics_cache;
@@ -106,6 +123,7 @@ struct ass_shaper {
 
     char whole_text_layout;
     bool all_ltr;
+    bool has_extra_glyphs;
 };
 
 struct ass_shaper_metrics_data {
@@ -164,7 +182,7 @@ void ass_shaper_empty_cache(ASS_Shaper *shaper)
     for (int i = 0; i < SHAPER_FONT_CACHE_SIZE; i++) {
         hb_shape_plan_destroy(shaper->font_cache[i].plan);
         hb_font_destroy(shaper->font_cache[i].hb_font);
-        ass_cache_dec_ref(shaper->font_cache[i].key.font);
+        ass_cache_dec_ref(shaper->font_cache[i].font);
     }
     memset(shaper->font_cache, 0, sizeof(shaper->font_cache));
     shaper->font_cache_next = 0;
@@ -280,7 +298,7 @@ size_t ass_face_size_metrics_construct(void *key, void *value, void *priv)
 
     FT_Face face = k->font->faces[k->face_index];
 
-    ass_face_set_size(face, k->size);
+    ass_font_set_size(k->font, k->face_index, k->size);
 
     memcpy(v, &face->size->metrics, sizeof(FT_Size_Metrics));
 
@@ -297,7 +315,7 @@ size_t ass_glyph_metrics_construct(void *key, void *value, void *priv)
 
     FT_Face face = k->font->faces[k->face_index];
 
-    ass_face_set_size(face, k->size);
+    ass_font_set_size(k->font, k->face_index, k->size);
 
     if (FT_Load_Glyph(face, k->glyph_index, load_flags)) {
         v->width = -1;
@@ -346,7 +364,8 @@ get_glyph_nominal(hb_font_t *font, void *font_data, hb_codepoint_t unicode,
         return false;
 
     // rotate glyph advances for @fonts while we still know the Unicode codepoints
-    get_cached_metrics(metrics_priv, unicode, *glyph);
+    if (metrics_priv->hash_key.font->desc.vertical && unicode >= VERTICAL_LOWER_BOUND)
+        get_cached_metrics(metrics_priv, unicode, *glyph);
     return true;
 }
 
@@ -364,7 +383,8 @@ get_glyph_variation(hb_font_t *font, void *font_data, hb_codepoint_t unicode,
         return false;
 
     // rotate glyph advances for @fonts while we still know the Unicode codepoints
-    get_cached_metrics(metrics_priv, unicode, *glyph);
+    if (metrics_priv->hash_key.font->desc.vertical && unicode >= VERTICAL_LOWER_BOUND)
+        get_cached_metrics(metrics_priv, unicode, *glyph);
     return true;
 }
 
@@ -514,25 +534,34 @@ bool ass_create_hb_font(ASS_Font *font, int index,
 static ShaperFontSlot *get_hb_font_slot(ASS_Shaper *shaper, GlyphInfo *info)
 {
     ASS_Font *font = info->font;
+    int face_index = info->face_index;
+    double size = info->font_size;
 
     FaceSizeMetricsHashKey key = {
-        .font = info->font,
-        .face_index = info->face_index,
-        .size = info->font_size,
+        .size = size,
+        .font = font,
+        .face_index = face_index,
     };
     for (int i = 0; i < SHAPER_FONT_CACHE_SIZE; i++) {
         ShaperFontSlot *slot = &shaper->font_cache[i];
-        if (slot->hb_font && slot->key.font == key.font &&
-            slot->key.size == key.size &&
-            slot->key.face_index == key.face_index)
+        if (slot->hb_font && slot->font == font && slot->face_index == face_index) {
+            if (slot->size != size) {
+                FT_Size_Metrics *m = ass_cache_get(shaper->face_size_metrics_cache, &key, NULL);
+                if (!m)
+                    return NULL;
+                slot->metrics->hash_key.size = size;
+                slot->size = size;
+                update_hb_size(slot->hb_font, font->faces[face_index], m);
+            }
             return slot;
+        }
     }
 
     FT_Size_Metrics *m = ass_cache_get(shaper->face_size_metrics_cache, &key, NULL);
     if (!m)
         return NULL;
 
-    hb_font_t *hb_font = hb_font_create_sub_font(font->hb_fonts[info->face_index]);
+    hb_font_t *hb_font = hb_font_create_sub_font(font->hb_fonts[face_index]);
     if (hb_font_is_immutable(hb_font))
         return NULL;
 
@@ -547,17 +576,20 @@ static ShaperFontSlot *get_hb_font_slot(ASS_Shaper *shaper, GlyphInfo *info)
 
     hb_font_set_funcs(hb_font, shaper->font_funcs, metrics, free);
 
-    update_hb_size(hb_font, font->faces[info->face_index], m);
+    update_hb_size(hb_font, font->faces[face_index], m);
 
     ShaperFontSlot *slot = &shaper->font_cache[shaper->font_cache_next];
     shaper->font_cache_next = (shaper->font_cache_next + 1) & (SHAPER_FONT_CACHE_SIZE - 1);
     hb_shape_plan_destroy(slot->plan);
     slot->plan = NULL;
     hb_font_destroy(slot->hb_font);
-    ass_cache_dec_ref(slot->key.font);
+    ass_cache_dec_ref(slot->font);
     slot->hb_font = hb_font;
-    slot->key = key;
-    ass_cache_inc_ref(key.font);
+    slot->metrics = metrics;
+    slot->font = font;
+    slot->face_index = face_index;
+    slot->size = size;
+    ass_cache_inc_ref(font);
     return slot;
 }
 
@@ -655,23 +687,40 @@ static hb_language_t script_to_language(hb_script_t script)
 static hb_language_t
 hb_shaper_get_run_language(ASS_Shaper *shaper, hb_script_t script)
 {
-    hb_language_t lang;
-
     // override set, use it
     if (shaper->language != HB_LANGUAGE_INVALID)
         return shaper->language;
 
+    // Fast path for common scripts using pre-interned languages (zero global lock)
+    switch (script) {
+    case HB_SCRIPT_LATIN:    return shaper->lang_en;
+    case HB_SCRIPT_HIRAGANA:
+    case HB_SCRIPT_KATAKANA: return shaper->lang_ja;
+    case HB_SCRIPT_HAN:
+    case HB_SCRIPT_COMMON:
+    case HB_SCRIPT_INHERITED:
+    case HB_SCRIPT_UNKNOWN:  return shaper->lang_default;
+    case HB_SCRIPT_ARABIC:   return shaper->lang_ar;
+    case HB_SCRIPT_HANGUL:   return shaper->lang_ko;
+    case HB_SCRIPT_CYRILLIC: return shaper->lang_ru;
+    case HB_SCRIPT_HEBREW:   return shaper->lang_he;
+    case HB_SCRIPT_GREEK:    return shaper->lang_el;
+    case HB_SCRIPT_THAI:     return shaper->lang_th;
+    default: break;
+    }
+
     // get default language for given script
-    lang = script_to_language(script);
+    hb_language_t lang = script_to_language(script);
 
     // no dice, use system default
     if (lang == HB_LANGUAGE_INVALID)
-        lang = hb_language_get_default();
+        lang = shaper->lang_default;
 
     return lang;
 }
 
-static void place_shaped_glyph(GlyphInfo *glyphs, unsigned idx, uint32_t glyph_index,
+static void place_shaped_glyph(ASS_Shaper *shaper, GlyphInfo *glyphs, unsigned idx,
+                               uint32_t glyph_index,
                                int32_t x_offset, int32_t y_offset,
                                int32_t x_advance, int32_t y_advance)
 {
@@ -688,16 +737,17 @@ static void place_shaped_glyph(GlyphInfo *glyphs, unsigned idx, uint32_t glyph_i
             memcpy(info->next, info, sizeof(GlyphInfo));
             info = info->next;
             info->next = NULL;
+            shaper->has_extra_glyphs = true;
         }
     }
 
     // set position and advance
     info->skip = false;
     info->glyph_index = glyph_index;
-    info->offset.x    = ass_lrint(x_offset * info->scale_x);
-    info->offset.y    = ass_lrint(-y_offset * info->scale_y);
-    info->advance.x   = ass_lrint(x_advance * info->scale_x);
-    info->advance.y   = ass_lrint(-y_advance * info->scale_y);
+    info->offset.x    = x_offset  ? ass_lrint(x_offset * info->scale_x)  : 0;
+    info->offset.y    = y_offset  ? ass_lrint(-y_offset * info->scale_y) : 0;
+    info->advance.x   = x_advance ? ass_lrint(x_advance * info->scale_x) : 0;
+    info->advance.y   = y_advance ? ass_lrint(-y_advance * info->scale_y) : 0;
 
     // accumulate advance in the root glyph
     root->cluster_advance.x += info->advance.x;
@@ -712,7 +762,7 @@ static void place_shaped_glyph(GlyphInfo *glyphs, unsigned idx, uint32_t glyph_i
  * \param offset offset into GlyphInfo array
  */
 static void
-shape_harfbuzz_process_run(GlyphInfo *glyphs, hb_buffer_t *buf, int offset)
+shape_harfbuzz_process_run(ASS_Shaper *shaper, GlyphInfo *glyphs, hb_buffer_t *buf, int offset)
 {
     int j;
     int num_glyphs = hb_buffer_get_length(buf);
@@ -720,7 +770,7 @@ shape_harfbuzz_process_run(GlyphInfo *glyphs, hb_buffer_t *buf, int offset)
     hb_glyph_position_t *pos    = hb_buffer_get_glyph_positions(buf, NULL);
 
     for (j = 0; j < num_glyphs; j++)
-        place_shaped_glyph(glyphs, glyph_info[j].cluster + offset, glyph_info[j].codepoint,
+        place_shaped_glyph(shaper, glyphs, glyph_info[j].cluster + offset, glyph_info[j].codepoint,
                            pos[j].x_offset, pos[j].y_offset,
                            pos[j].x_advance, pos[j].y_advance);
 }
@@ -887,6 +937,7 @@ static bool shape_harfbuzz(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
         SingleGlyphShapeEntry *sg_entry = NULL;
         uint64_t sg_font_uid = 0;
         uint64_t sg_size_bits = 0;
+        const void *sg_charmap = NULL;
         uint8_t sg_flags = 0;
         if (i == offset && !lead_context && !trail_context &&
             (!shaper->whole_text_layout || len == 1) &&
@@ -894,6 +945,7 @@ static bool shape_harfbuzz(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
             glyphs[offset].font->uid) {
             GlyphInfo *info = glyphs + offset;
             sg_font_uid = info->font->uid;
+            sg_charmap = info->font->faces[info->face_index]->charmap;
             memcpy(&sg_size_bits, &info->font_size, sizeof(sg_size_bits));
             sg_flags = (uint8_t) ((props.direction == HB_DIRECTION_RTL ? 1 : 0) |
                                   (info->hspacing ? 0 : 2) |
@@ -908,6 +960,7 @@ static bool shape_harfbuzz(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
             sg_entry = &shaper->single_glyph_cache[h & (SINGLE_GLYPH_CACHE_SIZE - 1)];
             if (sg_entry->font_uid == sg_font_uid &&
                 sg_entry->font_size_bits == sg_size_bits &&
+                sg_entry->charmap == sg_charmap &&
                 sg_entry->symbol == info->symbol &&
                 sg_entry->face_index == info->face_index &&
                 sg_entry->script == props.script &&
@@ -915,10 +968,10 @@ static bool shape_harfbuzz(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
                 sg_entry->flags == sg_flags) {
                 info->skip = false;
                 info->glyph_index = sg_entry->glyph_index;
-                info->offset.x    = ass_lrint(sg_entry->x_offset * info->scale_x);
-                info->offset.y    = ass_lrint(-sg_entry->y_offset * info->scale_y);
-                info->advance.x   = ass_lrint(sg_entry->x_advance * info->scale_x);
-                info->advance.y   = ass_lrint(-sg_entry->y_advance * info->scale_y);
+                info->offset.x    = sg_entry->x_offset  ? ass_lrint(sg_entry->x_offset * info->scale_x)  : 0;
+                info->offset.y    = sg_entry->y_offset  ? ass_lrint(-sg_entry->y_offset * info->scale_y) : 0;
+                info->advance.x   = sg_entry->x_advance ? ass_lrint(sg_entry->x_advance * info->scale_x) : 0;
+                info->advance.y   = sg_entry->y_advance ? ass_lrint(-sg_entry->y_advance * info->scale_y) : 0;
                 info->cluster_advance.x += info->advance.x;
                 info->cluster_advance.y += info->advance.y;
                 continue;
@@ -950,7 +1003,7 @@ static bool shape_harfbuzz(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
         if (shaped) {
             for (int j = 0; j < shaped->count; j++) {
                 const ShapedGlyph *g = shaped->glyphs + j;
-                place_shaped_glyph(glyphs, g->cluster + offset, g->glyph,
+                place_shaped_glyph(shaper, glyphs, g->cluster + offset, g->glyph,
                                    g->x_offset, g->y_offset, g->x_advance, g->y_advance);
             }
         } else {
@@ -963,6 +1016,7 @@ static bool shape_harfbuzz(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
                 if (gi[0].cluster == 0) {
                     sg_entry->font_uid = sg_font_uid;
                     sg_entry->font_size_bits = sg_size_bits;
+                    sg_entry->charmap = sg_charmap;
                     sg_entry->symbol = glyphs[offset].symbol;
                     sg_entry->script = props.script;
                     sg_entry->language = props.language;
@@ -976,7 +1030,7 @@ static bool shape_harfbuzz(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
                 }
             }
 
-            shape_harfbuzz_process_run(glyphs, buf,
+            shape_harfbuzz_process_run(shaper, glyphs, buf,
                     shaper->whole_text_layout ? 0 : offset - lead_context);
             hb_buffer_reset(buf);
         }
@@ -1012,6 +1066,21 @@ void ass_shaper_determine_script(ASS_Shaper *shaper, GlyphInfo *glyphs,
                 info->script = HB_SCRIPT_COMMON;
                 backwards_scan = 1;
             }
+            continue;
+        }
+        if (sym >= 0x4E00 && sym <= 0x9FFF) {
+            info->script = HB_SCRIPT_HAN;
+            last_script = HB_SCRIPT_HAN;
+            continue;
+        }
+        if (sym >= 0x3041 && sym <= 0x3096) {
+            info->script = HB_SCRIPT_HIRAGANA;
+            last_script = HB_SCRIPT_HIRAGANA;
+            continue;
+        }
+        if (sym >= 0x30A1 && sym <= 0x30FA) {
+            info->script = HB_SCRIPT_KATAKANA;
+            last_script = HB_SCRIPT_KATAKANA;
             continue;
         }
         info->script = hb_unicode_script(ufuncs, sym);
@@ -1262,6 +1331,7 @@ bool ass_shaper_shape(ASS_Shaper *shaper, TextInfo *text_info)
     GlyphInfo *glyphs = text_info->glyphs;
     shaper->event_text = text_info->event_text;
 
+    shaper->has_extra_glyphs = false;
     if (text_info->length == 1) {
         shaper->all_ltr = true;
         if (glyphs[0].drawing_text.str) {
@@ -1283,8 +1353,28 @@ bool ass_shaper_shape(ASS_Shaper *shaper, TextInfo *text_info)
     if (!check_codepoint_allocations(shaper, text_info->length))
         return false;
 
-    for (i = 0; i < text_info->length; i++)
-        shaper->event_text[i] = glyphs[i].symbol;
+    bool fast_ltr = (shaper->shaping_level == ASS_SHAPING_COMPLEX &&
+                     (shaper->base_direction == FRIBIDI_PAR_LTR ||
+                      shaper->base_direction == FRIBIDI_PAR_ON));
+    for (i = 0; i < text_info->length; i++) {
+        FriBidiChar sym = glyphs[i].symbol;
+        shaper->event_text[i] = sym;
+        if (fast_ltr) {
+            // Printable ASCII, Hiragana, Katakana, CJK Unified Ideographs all have
+            // non-RTL, non-paragraph-separator bidi classes -> all embedding levels are 0.
+            if (!((sym >= 0x20 && sym <= 0x7E) ||
+                  (sym >= 0x3041 && sym <= 0x3096) ||
+                  (sym >= 0x30A1 && sym <= 0x30FA) ||
+                  (sym >= 0x4E00 && sym <= 0x9FFF)))
+                fast_ltr = false;
+        }
+    }
+
+    if (fast_ltr) {
+        memset(shaper->emblevels, 0, text_info->length * sizeof(*shaper->emblevels));
+        shaper->all_ltr = true;
+        return shape_harfbuzz(shaper, glyphs, text_info->length);
+    }
 
     fribidi_get_bidi_types(shaper->event_text,
             text_info->length, shaper->ctypes);
@@ -1363,6 +1453,16 @@ ASS_Shaper *ass_shaper_new(Cache *metrics_cache, Cache *face_size_metrics_cache,
 
     shaper->base_direction = FRIBIDI_PAR_ON;
 
+    shaper->lang_default = hb_language_get_default();
+    shaper->lang_en = hb_language_from_string("en", 2);
+    shaper->lang_ja = hb_language_from_string("ja", 2);
+    shaper->lang_ar = hb_language_from_string("ar", 2);
+    shaper->lang_ko = hb_language_from_string("ko", 2);
+    shaper->lang_ru = hb_language_from_string("ru", 2);
+    shaper->lang_he = hb_language_from_string("he", 2);
+    shaper->lang_el = hb_language_from_string("el", 2);
+    shaper->lang_th = hb_language_from_string("th", 2);
+
     init_features(shaper);
     shaper->face_size_metrics_cache = face_size_metrics_cache;
     shaper->metrics_cache = metrics_cache;
@@ -1402,9 +1502,11 @@ error:
  */
 void ass_shaper_cleanup(ASS_Shaper *shaper, TextInfo *text_info)
 {
-    int i;
+    if (!shaper->has_extra_glyphs)
+        return;
+    shaper->has_extra_glyphs = false;
 
-    for (i = 0; i < text_info->length; i++) {
+    for (int i = 0; i < text_info->length; i++) {
         GlyphInfo *info = text_info->glyphs + i;
         info = info->next;
         while (info) {

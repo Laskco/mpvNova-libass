@@ -74,20 +74,22 @@ START(bitmap, bitmap_hash_key)
 END(BitmapHashKey)
 #endif
 
+#ifndef ASS_POD_KEY_HASH
 // font is refed when inserted and unrefed when dropped
 START(face_size_metrics, face_size_metrics_hash_key)
-    GENERIC(ASS_Font *, font)
     GENERIC(double, size)
+    GENERIC(ASS_Font *, font)
     GENERIC(int, face_index)
 END(FaceSizeMetricsHashKey)
 
 // font is refed when inserted and unrefed when dropped
 START(glyph_metrics, glyph_metrics_hash_key)
-    GENERIC(ASS_Font *, font)
     GENERIC(double, size)
+    GENERIC(ASS_Font *, font)
     GENERIC(int, face_index)
     GENERIC(int, glyph_index)
 END(GlyphMetricsHashKey)
+#endif
 
 // describes a run of text as HarfBuzz shapes it
 // font is refed when inserted and unrefed when dropped;
@@ -108,17 +110,19 @@ START(shape, shape_hash_key)
     STRING(text)
 END(ShapeHashKey)
 
+#ifndef ASS_POD_KEY_HASH
 // describes an outline glyph
 // font is refed when inserted and unrefed when dropped
 START(glyph, glyph_hash_key)
-    GENERIC(ASS_Font *, font)
     GENERIC(double, size) // font size
+    GENERIC(ASS_Font *, font)
     GENERIC(int, face_index)
     GENERIC(int, glyph_index)
     GENERIC(int, bold)
     GENERIC(int, italic)
     GENERIC(unsigned, flags) // glyph decoration flags
 END(GlyphHashKey)
+#endif
 
 // describes an outline drawing
 // on call to ass_cache_get(), text is a non-owning view;
@@ -158,19 +162,21 @@ START(bitmap_ref, bitmap_ref_key)
 END(BitmapRef)
 #endif
 
+#ifndef ASS_POD_KEY_HASH
 // describes a rendered event; look is the renderer's look_generation
 // on call to ass_cache_get(), effect and text are non-owning views
 START(event, event_hash_key)
+    GENERIC(long long, plateau_from)
+    GENERIC(long long, plateau_until)
     GENERIC(uint32_t, look)
     GENERIC(int, style)
     GENERIC(int, margin_l)
     GENERIC(int, margin_r)
     GENERIC(int, margin_v)
-    GENERIC(long long, plateau_from)
-    GENERIC(long long, plateau_until)
     STRING(effect)
     STRING(text)
 END(EventHashKey)
+#endif
 
 #undef START
 #undef GENERIC

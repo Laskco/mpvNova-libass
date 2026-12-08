@@ -37,5 +37,17 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
 int ass_event_has_hard_overrides(char *str);
 void ass_apply_fade(uint32_t *clr, int fade);
 
+static inline bool ass_effect_is_transition(const char *effect)
+{
+    if (!effect || !effect[0])
+        return false;
+    if (effect[0] == 'B')
+        return strncmp(effect, "Banner;", 7) == 0;
+    if (effect[0] == 'S')
+        return strncmp(effect, "Scroll up;", 10) == 0 ||
+               strncmp(effect, "Scroll down;", 12) == 0;
+    return false;
+}
+
 
 #endif /* LIBASS_PARSE_H */

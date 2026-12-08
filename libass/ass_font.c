@@ -549,6 +549,10 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
                                                sizeof(*font->char_indices[0]));
     font->faces[font->n_faces] = face;
     font->faces_uid[font->n_faces] = uid;
+    font->face_style_flags[font->n_faces] = ass_face_get_style_flags(face);
+    font->face_weight[font->n_faces] = ass_face_get_weight(face);
+    font->face_is_ps[font->n_faces] = ass_face_is_postscript(face);
+    font->face_size_d6[font->n_faces] = -1;
     if (!font->char_indices[font->n_faces] ||
         !ass_create_hb_font(font, font->n_faces, emb_data, emb_size)) {
         free(font->char_indices[font->n_faces]);
@@ -641,6 +645,23 @@ void ass_face_set_size(FT_Face face, double size)
     rq.height = double_to_d6(size);
     rq.horiResolution = rq.vertResolution = 0;
     FT_Request_Size(face, &rq);
+}
+
+void ass_font_set_size(ASS_Font *font, int face_index, double size)
+{
+    int32_t height = double_to_d6(size);
+    if (font->face_size_d6[face_index] == height)
+        return;
+    FT_Size_RequestRec rq;
+    memset(&rq, 0, sizeof(rq));
+    rq.type = FT_SIZE_REQUEST_TYPE_REAL_DIM;
+    rq.width = 0;
+    rq.height = height;
+    rq.horiResolution = rq.vertResolution = 0;
+    if (!FT_Request_Size(font->faces[face_index], &rq))
+        font->face_size_d6[face_index] = height;
+    else
+        font->face_size_d6[face_index] = -1;
 }
 
 bool ass_face_is_postscript(FT_Face face)
@@ -736,12 +757,12 @@ static void ass_glyph_embolden(FT_GlyphSlot slot)
 /**
  * Slightly italicize a glyph
  */
-static void ass_glyph_italicize(FT_Face face)
+static void ass_glyph_italicize(FT_Face face, bool is_postscript)
 {
     FT_Matrix xfrm = {
         .xx = 0x10000L,
         .yx = 0x00000L,
-        .xy = ass_face_is_postscript(face)
+        .xy = is_postscript
             ? 0x02d24L /* tan(10 deg) */
             : 0x05700L /* matches GDI; effectively tan(18.77 deg) */,
         .yy = 0x10000L,
@@ -913,11 +934,11 @@ bool ass_font_get_glyph(ASS_Font *font, int face_index, int index,
         return false;
     }
 
-    FT_Long style_flags = ass_face_get_style_flags(face);
+    FT_Long style_flags = font->face_style_flags[face_index];
     if (!(style_flags & FT_STYLE_FLAG_ITALIC) && (font->desc.italic > 55))
-        ass_glyph_italicize(face);
+        ass_glyph_italicize(face, font->face_is_ps[face_index]);
     if (!(style_flags & FT_STYLE_FLAG_BOLD) &&
-        font->desc.bold > ass_face_get_weight(face) + 150)
+        font->desc.bold > font->face_weight[face_index] + 150)
         ass_glyph_embolden(face->glyph);
     return true;
 }

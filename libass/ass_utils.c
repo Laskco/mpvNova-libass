@@ -237,6 +237,19 @@ unsigned ass_utf8_get_char(char **str)
 {
     uint8_t *strp = (uint8_t *) * str;
     unsigned c = *strp++;
+    if (c < 0x80) {
+        *str = (char *) strp;
+        return c;
+    }
+    // Fast path for 3-byte UTF-8 (Japanese Hiragana/Katakana/CJK/most BMP)
+    if ((c & 0xF0) == 0xE0 &&
+        (strp[0] & 0xC0) == 0x80 &&
+        (strp[1] & 0xC0) == 0x80 &&
+        (strp[2] & 0xC0) != 0x80) {
+        *str = (char *) (strp + 2);
+        return ((c & 0x0F) << 12) | ((unsigned) (strp[0] & 0x3F) << 6) |
+               (unsigned) (strp[1] & 0x3F);
+    }
     unsigned mask = 0x80;
     int len = -1;
     while (c & mask) {

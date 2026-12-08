@@ -75,6 +75,9 @@ void ass_free_track(ASS_Track *track)
         free(track->parser_priv->read_order_bitmap);
         free(track->parser_priv->fontname);
         free(track->parser_priv->fontdata);
+        free(track->parser_priv->event_fmt_fields);
+        free(track->parser_priv->block_min_start);
+        free(track->parser_priv->block_max_end);
         free(track->parser_priv);
     }
     free(track->style_format);
@@ -148,6 +151,8 @@ void ass_free_event(ASS_Track *track, int eid)
     free(event->Effect);
     free(event->Text);
     free(event->render_priv);
+    if (track->parser_priv && eid < track->parser_priv->block_indexed_events)
+        track->parser_priv->block_indexed_events = -1;
 }
 
 void ass_free_style(ASS_Track *track, int sid)
@@ -248,14 +253,42 @@ static void set_default_style(ASS_Style *style)
 
 static long long string2timecode(ASS_Library *library, char *p)
 {
-    int32_t h, m, s, ms;
+    // Fast path for standard ASS timestamps "H:MM:SS.CC" (no sscanf overhead).
+    const char *s = p;
+    while (*s == ' ' || *s == '\t')
+        s++;
+    if ((unsigned) (*s - '0') <= 9) {
+        int32_t h = 0, m = 0, sec = 0, cs = 0;
+        const char *q = s;
+        while ((unsigned) (*q - '0') <= 9 && h < 100000)
+            h = h * 10 + (*q++ - '0');
+        if (*q == ':' && (unsigned) (q[1] - '0') <= 9) {
+            q++;
+            while ((unsigned) (*q - '0') <= 9 && m < 100000)
+                m = m * 10 + (*q++ - '0');
+            if (*q == ':' && (unsigned) (q[1] - '0') <= 9) {
+                q++;
+                while ((unsigned) (*q - '0') <= 9 && sec < 100000)
+                    sec = sec * 10 + (*q++ - '0');
+                if (*q == '.' && (unsigned) (q[1] - '0') <= 9) {
+                    q++;
+                    while ((unsigned) (*q - '0') <= 9 && cs < 100000)
+                        cs = cs * 10 + (*q++ - '0');
+                    if (h < 100000 && m < 100000 && sec < 100000 && cs < 100000 &&
+                        !((unsigned) (*q - '0') <= 9))
+                        return ((h * 60LL + m) * 60 + sec) * 1000 + cs * 10LL;
+                }
+            }
+        }
+    }
+    int32_t h, m, sec, ms;
     long long tm;
-    int res = sscanf(p, "%" SCNd32 ":%" SCNd32 ":%" SCNd32 ".%" SCNd32, &h, &m, &s, &ms);
+    int res = sscanf(p, "%" SCNd32 ":%" SCNd32 ":%" SCNd32 ".%" SCNd32, &h, &m, &sec, &ms);
     if (res < 4) {
         ass_msg(library, MSGL_WARN, "Bad timestamp");
         return 0;
     }
-    tm = ((h * 60LL + m) * 60 + s) * 1000 + ms * 10LL;
+    tm = ((h * 60LL + m) * 60 + sec) * 1000 + ms * 10LL;
     return tm;
 }
 
@@ -484,6 +517,99 @@ static char *next_token(char **str, bool rtrim)
     return start;
 }
 
+enum {
+    EVT_FMT_UNKNOWN = 0,
+    EVT_FMT_LAYER,
+    EVT_FMT_STYLE,
+    EVT_FMT_NAME,
+    EVT_FMT_EFFECT,
+    EVT_FMT_MARGIN_L,
+    EVT_FMT_MARGIN_R,
+    EVT_FMT_MARGIN_V,
+    EVT_FMT_START,
+    EVT_FMT_DURATION,
+    EVT_FMT_TEXT,
+};
+
+static bool compile_event_format(ASS_Track *track)
+{
+    ASS_ParserPriv *pp = track->parser_priv;
+    if (pp->event_fmt_src == track->event_format && pp->event_fmt_fields)
+        return true;
+
+    char *format = strdup(track->event_format);
+    if (!format)
+        return false;
+
+    int count = 0, cap = 16;
+    uint8_t *fields = malloc(cap);
+    if (!fields) {
+        free(format);
+        return false;
+    }
+
+    char *q = format;
+    char *tname;
+    while (1) {
+        NEXTNAME(q, tname);
+        if (count == cap) {
+            cap *= 2;
+            uint8_t *grown = realloc(fields, cap);
+            if (!grown) {
+                free(fields);
+                free(format);
+                return false;
+            }
+            fields = grown;
+        }
+        uint8_t f = EVT_FMT_UNKNOWN;
+        if (ass_strcasecmp(tname, "Text") == 0)
+            f = EVT_FMT_TEXT;
+        else if (ass_strcasecmp(tname, "Layer") == 0)
+            f = EVT_FMT_LAYER;
+        else if (ass_strcasecmp(tname, "Style") == 0)
+            f = EVT_FMT_STYLE;
+        else if (ass_strcasecmp(tname, "Name") == 0 || ass_strcasecmp(tname, "Actor") == 0)
+            f = EVT_FMT_NAME;
+        else if (ass_strcasecmp(tname, "Effect") == 0)
+            f = EVT_FMT_EFFECT;
+        else if (ass_strcasecmp(tname, "MarginL") == 0)
+            f = EVT_FMT_MARGIN_L;
+        else if (ass_strcasecmp(tname, "MarginR") == 0)
+            f = EVT_FMT_MARGIN_R;
+        else if (ass_strcasecmp(tname, "MarginV") == 0)
+            f = EVT_FMT_MARGIN_V;
+        else if (ass_strcasecmp(tname, "Start") == 0)
+            f = EVT_FMT_START;
+        else if (ass_strcasecmp(tname, "End") == 0 || ass_strcasecmp(tname, "Duration") == 0)
+            f = EVT_FMT_DURATION;
+        fields[count++] = f;
+        if (f == EVT_FMT_TEXT)
+            break;
+    }
+
+    free(format);
+    free(pp->event_fmt_fields);
+    pp->event_fmt_fields = fields;
+    pp->event_fmt_count = count;
+    pp->event_fmt_src = track->event_format;
+    return true;
+}
+
+static inline void assign_opt_str(char **dst, const char *token)
+{
+    if (*token == '\0') {
+        free(*dst);
+        *dst = NULL;
+    } else {
+        char *new_str = strdup(token);
+        if (new_str) {
+            free(*dst);
+            *dst = new_str;
+        }
+    }
+}
+
 /**
  * \brief Parse the tail of Dialogue line
  * \param track track
@@ -495,23 +621,17 @@ static int process_event_tail(ASS_Track *track, ASS_Event *event,
                               char *str, int n_ignored)
 {
     char *token;
-    char *tname;
     char *p = str;
-    int i;
-    ASS_Event *target = event;
 
-    char *format = strdup(track->event_format);
-    if (!format)
+    if (!compile_event_format(track))
         return -1;
-    char *q = format;           // format scanning pointer
 
-    for (i = 0; i < n_ignored; ++i) {
-        NEXTVAL(q, tname);
-    }
+    const uint8_t *fields = track->parser_priv->event_fmt_fields;
+    int count = track->parser_priv->event_fmt_count;
 
-    while (1) {
-        NEXTNAME(q, tname);
-        if (ass_strcasecmp(tname, "Text") == 0) {
+    for (int i = n_ignored; i < count; ++i) {
+        uint8_t f = fields[i];
+        if (f == EVT_FMT_TEXT) {
             event->Text = strdup(p);
             if (event->Text && *event->Text != 0) {
                 char *end = event->Text + strlen(event->Text);
@@ -520,26 +640,42 @@ static int process_event_tail(ASS_Track *track, ASS_Event *event,
                     *--end = 0;
             }
             event->Duration -= event->Start;
-            free(format);
             return event->Text ? 0 : -1;           // "Text" is always the last
         }
         NEXTVAL(p, token);
 
-        ALIAS(End, Duration)    // temporarily store end timecode in event->Duration
-        ALIAS(Actor, Name)      // both variants are used in files
-        PARSE_START
-            INTVAL(Layer)
-            STYLEVAL(Style)
-            OPTSTRVAL(Name)
-            OPTSTRVAL(Effect)
-            INTVAL(MarginL)
-            INTVAL(MarginR)
-            INTVAL(MarginV)
-            TIMEVAL(Start)
-            TIMEVAL(Duration)
-        PARSE_END
+        switch (f) {
+        case EVT_FMT_LAYER:
+            event->Layer = parse_int_header(token);
+            break;
+        case EVT_FMT_STYLE:
+            event->Style = ass_lookup_style(track, token);
+            break;
+        case EVT_FMT_NAME:
+            assign_opt_str(&event->Name, token);
+            break;
+        case EVT_FMT_EFFECT:
+            assign_opt_str(&event->Effect, token);
+            break;
+        case EVT_FMT_MARGIN_L:
+            event->MarginL = parse_int_header(token);
+            break;
+        case EVT_FMT_MARGIN_R:
+            event->MarginR = parse_int_header(token);
+            break;
+        case EVT_FMT_MARGIN_V:
+            event->MarginV = parse_int_header(token);
+            break;
+        case EVT_FMT_START:
+            event->Start = string2timecode(track->library, token);
+            break;
+        case EVT_FMT_DURATION:
+            event->Duration = string2timecode(track->library, token);
+            break;
+        default:
+            break;
+        }
     }
-    free(format);
     return 1;
 }
 
@@ -939,6 +1075,7 @@ static int process_info_line(ASS_Track *track, char *str)
 static void event_format_fallback(ASS_Track *track)
 {
     track->parser_priv->state = PST_EVENTS;
+    track->parser_priv->event_fmt_src = NULL;
     if (track->track_type == TRACK_TYPE_SSA)
         track->event_format = strdup(ssa_event_format);
     else
@@ -1008,6 +1145,7 @@ static int process_events_line(ASS_Track *track, char *str)
     if (!strncmp(str, "Format:", 7)) {
         char *p = str + 7;
         skip_spaces(&p);
+        track->parser_priv->event_fmt_src = NULL;
         free(track->event_format);
         track->event_format = strdup(p);
         if (!track->event_format)
@@ -1320,6 +1458,7 @@ void ass_set_check_readorder(ASS_Track *track, int check_readorder)
 void ass_process_chunk(ASS_Track *track, const char *data, int size,
                        long long timecode, long long duration)
 {
+    char stack_buf[1024];
     char *str = NULL;
     int eid;
     char *p;
@@ -1339,9 +1478,13 @@ void ass_process_chunk(ASS_Track *track, const char *data, int size,
         goto cleanup;
     }
 
-    str = malloc(size + 1);
-    if (!str)
-        goto cleanup;
+    if ((size_t) size < sizeof(stack_buf)) {
+        str = stack_buf;
+    } else {
+        str = malloc((size_t) size + 1);
+        if (!str)
+            goto cleanup;
+    }
     memcpy(str, data, size);
     str[size] = '\0';
     ass_msg(track->library, MSGL_V, "Event at %" PRId64 ", +%" PRId64 ": %s",
@@ -1377,7 +1520,8 @@ void ass_process_chunk(ASS_Track *track, const char *data, int size,
     track->n_events--;
 
 cleanup:
-    free(str);
+    if (str != stack_buf)
+        free(str);
 }
 
 /**
@@ -1402,6 +1546,57 @@ void ass_flush_events(ASS_Track *track)
     free(track->parser_priv->read_order_bitmap);
     track->parser_priv->read_order_bitmap = NULL;
     track->parser_priv->read_order_elems = 0;
+    track->parser_priv->block_indexed_events = -1;
+}
+
+void ass_track_update_event_index(ASS_Track *track)
+{
+    ASS_ParserPriv *pp = track->parser_priv;
+    int n = track->n_events;
+    if (n < 256)
+        return;
+    if (pp->block_indexed_events == n)
+        return;
+
+    int n_blocks = (n + ASS_EVENT_BLOCK_SIZE - 1) >> ASS_EVENT_BLOCK_SHIFT;
+    if (n_blocks > pp->block_cap) {
+        int new_cap = FFMAX(n_blocks, pp->block_cap * 2);
+        long long *mins = realloc(pp->block_min_start, (size_t) new_cap * sizeof(*mins));
+        long long *maxs = realloc(pp->block_max_end, (size_t) new_cap * sizeof(*maxs));
+        if (!mins || !maxs) {
+            if (mins) pp->block_min_start = mins;
+            if (maxs) pp->block_max_end = maxs;
+            pp->block_indexed_events = -1;
+            return;
+        }
+        pp->block_min_start = mins;
+        pp->block_max_end = maxs;
+        pp->block_cap = new_cap;
+    }
+
+    int start_ev = (pp->block_indexed_events >= 0 && pp->block_indexed_events < n)
+        ? pp->block_indexed_events : 0;
+    int start_block = start_ev >> ASS_EVENT_BLOCK_SHIFT;
+    // Recompute the partial tail block completely if appending mid-block.
+    int b = start_block;
+    const ASS_Event *events = track->events;
+    for (; b < n_blocks; b++) {
+        int i0 = b << ASS_EVENT_BLOCK_SHIFT;
+        int i1 = FFMIN(i0 + ASS_EVENT_BLOCK_SIZE, n);
+        long long mn = LLONG_MAX;
+        long long mx = LLONG_MIN;
+        for (int i = i0; i < i1; i++) {
+            long long s = events[i].Start;
+            long long e = s + events[i].Duration;
+            if (e > s) {
+                if (s < mn) mn = s;
+                if (e > mx) mx = e;
+            }
+        }
+        pp->block_min_start[b] = mn;
+        pp->block_max_end[b] = mx;
+    }
+    pp->block_indexed_events = n;
 }
 
 void ass_configure_prune(ASS_Track *track, long long delay)
@@ -1442,6 +1637,7 @@ void ass_prune_events(ASS_Track *track, long long deadline)
         }
     }
     track->n_events = n_kept;
+    track->parser_priv->block_indexed_events = -1;
     if (track->max_events > 1024 && n_kept < track->max_events / 4) {
         int new_max = FFMAX(n_kept * 2, 256);
         ASS_Event *shrunk = realloc(track->events, (size_t) new_max * sizeof(*track->events));
@@ -1827,6 +2023,7 @@ ASS_Track *ass_new_track(ASS_Library *library)
     track->parser_priv->check_readorder = 1;
     track->parser_priv->prune_delay = -1;
     track->parser_priv->prune_next_ts = LLONG_MAX;
+    track->parser_priv->block_indexed_events = -1;
     return track;
 
 fail:
