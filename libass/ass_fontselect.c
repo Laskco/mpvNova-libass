@@ -1052,9 +1052,8 @@ static void process_fontdata(ASS_FontProvider *priv, int idx)
 
         memset(&info, 0, sizeof(ASS_FontProviderMetaData));
         bool got_info = get_font_info(selector->ftlibrary, face, NULL, &info);
-        // Close face immediately; check_glyph_ft reopens lazily only if fallback needs it.
-        FT_Done_Face(face);
         if (!got_info) {
+            FT_Done_Face(face);
             ass_msg(library, MSGL_WARN,
                     "Error getting metadata for embedded font '%s'", name);
             continue;
@@ -1064,6 +1063,7 @@ static void process_fontdata(ASS_FontProvider *priv, int idx)
 
         if (ft == NULL) {
             free_font_info(&info);
+            FT_Done_Face(face);
             continue;
         }
 
@@ -1080,6 +1080,9 @@ static void process_fontdata(ASS_FontProvider *priv, int idx)
         }
 
         free_font_info(&info);
+        // Close face after add_font duplicates info->postscript_name (owned by face);
+        // check_glyph_ft reopens lazily only if fallback needs it.
+        FT_Done_Face(face);
     }
 }
 

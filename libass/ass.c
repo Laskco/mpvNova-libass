@@ -79,6 +79,7 @@ void ass_free_track(ASS_Track *track)
         free(track->parser_priv->block_min_start);
         free(track->parser_priv->block_max_end);
         free(track->parser_priv);
+        track->parser_priv = NULL;
     }
     free(track->style_format);
     free(track->event_format);
