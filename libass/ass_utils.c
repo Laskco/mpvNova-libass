@@ -56,6 +56,38 @@ char *ass_strndup_fallback(const char *s, size_t n)
 }
 #endif
 
+#if defined(__ANDROID__) || defined(__linux__) || defined(__APPLE__)
+#include <stddef.h>
+void *ass_aligned_alloc(size_t alignment, size_t size, bool zero)
+{
+    assert(!(alignment & (alignment - 1))); // alignment must be power of 2
+    size_t alloc_size = size ? size : 1;
+    if (alignment <= _Alignof(max_align_t))
+        return zero ? calloc(1, alloc_size) : malloc(alloc_size);
+    // Preserve OS lazy zero-pages from calloc for large page-aligned allocations.
+    if (zero && alloc_size >= 4096) {
+        void *zptr = calloc(1, alloc_size);
+        if (!zptr)
+            return NULL;
+        if (((uintptr_t) zptr & (alignment - 1)) == 0)
+            return zptr;
+        free(zptr);
+    }
+    if (alignment < sizeof(void *))
+        alignment = sizeof(void *);
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, alignment, alloc_size) != 0)
+        return NULL;
+    if (zero)
+        memset(ptr, 0, alloc_size);
+    return ptr;
+}
+
+void ass_aligned_free(void *ptr)
+{
+    free(ptr);
+}
+#else
 void *ass_aligned_alloc(size_t alignment, size_t size, bool zero)
 {
     assert(!(alignment & (alignment - 1))); // alignment must be power of 2
@@ -78,6 +110,7 @@ void ass_aligned_free(void *ptr)
     if (ptr)
         free(*((void **)ptr - 1));
 }
+#endif
 
 /**
  * This works similar to realloc(ptr, nmemb * size), but checks for overflow.

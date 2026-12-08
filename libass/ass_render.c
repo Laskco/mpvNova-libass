@@ -200,8 +200,6 @@ ASS_Renderer *ass_renderer_init(ASS_Library *library)
 
     priv->cache.glyph_max = GLYPH_CACHE_MAX;
     priv->cache.growth = 1;
-    ass_cache_watch_returns(priv->cache.bitmap_cache, 13);
-    ass_cache_watch_returns(priv->cache.composite_cache, 13);
 
     if (!render_context_init(&priv->state, priv))
         goto fail;
@@ -231,7 +229,7 @@ void ass_renderer_done(ASS_Renderer *render_priv)
         return;
 
     ass_frame_unref(render_priv->images_root);
-    ass_frame_unref(render_priv->prev_images_root);
+    free(render_priv->prev_images);
 #ifdef ASS_EVENT_THREADS
     event_pool_done(render_priv->event_pool);
     free(render_priv->font_config);
@@ -270,6 +268,13 @@ void ass_renderer_done(ASS_Renderer *render_priv)
     free(render_priv);
 }
 
+static uint64_t next_bitmap_id_counter = 1;
+
+static inline uint64_t next_unique_bitmap_id(void)
+{
+    return __atomic_fetch_add(&next_bitmap_id_counter, 1, __ATOMIC_RELAXED);
+}
+
 /**
  * \brief Create a new ASS_Image
  * Parameters are the same as ASS_Image fields.
@@ -298,6 +303,7 @@ static ASS_Image *my_draw_bitmap(unsigned char *bitmap, int bitmap_w,
     ass_cache_inc_ref(source);
     img->buffer = source ? NULL : bitmap;
     img->ref_count = 0;
+    img->bitmap_id = source ? source->id : next_unique_bitmap_id();
 
     return &img->result;
 }
@@ -314,6 +320,7 @@ static ASS_Image *clone_image(const ASS_Image *img, void *holder)
     ass_cache_inc_ref(holder);
     clone->buffer = NULL;
     clone->ref_count = 0;
+    clone->bitmap_id = ((const ASS_ImagePriv *) img)->bitmap_id;
     return &clone->result;
 }
 
@@ -1132,6 +1139,7 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
 
         ASS_ImagePriv *priv = (ASS_ImagePriv *) cur;
         priv->buffer = cur->bitmap = nbuffer;
+        priv->bitmap_id = next_unique_bitmap_id();
         ass_cache_dec_ref(priv->source);
         priv->source = NULL;
     }
@@ -2279,10 +2287,17 @@ size_t ass_bitmap_construct(void *key, void *value, void *priv)
                                k->clip_align ? &clip : NULL, k->clip_align,
                                pre_simplified))
         memset(bm, 0, sizeof(*bm));
-    if (!reuse) {
+    if (reuse) {
+        size_t pts = FFMAX(outline[0].n_points, outline[1].n_points);
+        if (pts > state->renderer->raster_outline_window_max)
+            state->renderer->raster_outline_window_max = pts;
+    } else {
         ass_outline_free(&outline[0]);
         ass_outline_free(&outline[1]);
     }
+    size_t lb_used = state->rasterizer.size[0] + state->rasterizer.size[1];
+    if (lb_used > state->renderer->linebuf_window_max)
+        state->renderer->linebuf_window_max = lb_used;
     FLE_PHASE(6);
 #ifdef ASS_FLE_PROFILE
     render_priv->fle_phase_ns[8] += (uint64_t) bm->w * bm->h;
@@ -3524,19 +3539,22 @@ static void render_and_combine_glyphs(RenderContext *state,
                 if (fl & FILTER_FILL_IN_SHADOW)
                     base_key.filter.flags |= FILTER_FILL_IN_BORDER;
                 base_key.filter.shadow = (ASS_Vector) {0, 0};
-                bool base_ok = true;
-                if (key.bitmaps) {
-                    base_key.bitmaps = malloc(key.bitmap_count * sizeof(BitmapRef));
-                    if (base_key.bitmaps)
-                        memcpy(base_key.bitmaps, key.bitmaps,
-                               key.bitmap_count * sizeof(BitmapRef));
-                    else
-                        base_ok = false;
-                }
-                if (base_ok) {
-                    struct composite_construct_ctx base_ctx = { render_priv, NULL };
-                    ctx.base = ass_cache_get(render_priv->cache.composite_cache,
-                                             &base_key, &base_ctx);
+                ctx.base = ass_cache_find(render_priv->cache.composite_cache, &base_key);
+                if (!ctx.base) {
+                    bool base_ok = true;
+                    if (key.bitmaps) {
+                        base_key.bitmaps = malloc(key.bitmap_count * sizeof(BitmapRef));
+                        if (base_key.bitmaps)
+                            memcpy(base_key.bitmaps, key.bitmaps,
+                                   key.bitmap_count * sizeof(BitmapRef));
+                        else
+                            base_ok = false;
+                    }
+                    if (base_ok) {
+                        struct composite_construct_ctx base_ctx = { render_priv, NULL };
+                        ctx.base = ass_cache_get(render_priv->cache.composite_cache,
+                                                 &base_key, &base_ctx);
+                    }
                 }
             }
             val = ass_cache_get(render_priv->cache.composite_cache, &key, &ctx);
@@ -3628,23 +3646,27 @@ static bool alloc_composite_scratch(ASS_Renderer *render_priv, Bitmap *bm,
     if (stride > (INT_MAX - align) / (size_t) height)
         return false;
     size_t bytes = stride * (size_t) height + align;
-    size_t scratch_limit = 8 * 1024 * 1024;
+    size_t scratch_limit = 4 * 1024 * 1024;
 #ifdef ASS_EVENT_THREADS
     if (render_priv->is_event_worker)
-        scratch_limit = 4 * 1024 * 1024;
+        scratch_limit = 2 * 1024 * 1024;
 #endif
     if (bytes > scratch_limit)
         return false;
     if (bytes > render_priv->composite_scratch_size) {
         size_t cap = ass_align(64 * 1024, bytes);
+        ass_aligned_free(render_priv->composite_scratch);
+        render_priv->composite_scratch = NULL;
+        render_priv->composite_scratch_size = 0;
         void *buf = ass_aligned_alloc(align, cap, false);
         if (!buf)
             return false;
-        ass_aligned_free(render_priv->composite_scratch);
         render_priv->composite_scratch = buf;
         render_priv->composite_scratch_size = cap;
     }
     render_priv->composite_scratch_frame = render_priv->scratch_frame;
+    if (bytes > render_priv->composite_scratch_window_max)
+        render_priv->composite_scratch_window_max = bytes;
     memset(render_priv->composite_scratch, 0, bytes);
     bm->left = (int32_t) left;
     bm->top = (int32_t) top;
@@ -3727,8 +3749,15 @@ static bool try_cropped_single_blur(ASS_Renderer *render_priv, Bitmap *dst,
     if (x1 <= x0 || y1 <= y0)
         return true;
     unsigned align = 1U << render_priv->engine.align_order;
+#if defined(__ARM_NEON)
+    if ((((size_t) (x1 - x0)) & 7) != 0 && x1 != w0)
+        return false;
+    if ((size_t) x0 + ass_align(align, (size_t) (x1 - x0)) > (size_t) src->stride)
+        return false;
+#else
     if (((size_t) x0 & (align - 1)) != 0 || (((size_t) (x1 - x0)) & 7) != 0)
         return false;
+#endif
     if (left0 + x0 < INT_MIN || left0 + x0 > INT_MAX ||
         top0 + y0 < INT_MIN || top0 + y0 > INT_MAX)
         return false;
@@ -3751,6 +3780,7 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
     CompositeHashKey *k = key;
     CompositeHashValue *v = value;
     memset(v, 0, sizeof(*v));
+    v->id = next_unique_bitmap_id();
 
     if (ctx->base) {
         CompositeHashValue *base = (CompositeHashValue *) ctx->base;
@@ -3767,17 +3797,28 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
         v->base = base;
         ass_cache_inc_ref(base);
         if (flags & FILTER_NONZERO_SHADOW) {
+            int sx = k->filter.shadow.x & SUBPIXEL_MASK;
+            int sy = k->filter.shadow.y & SUBPIXEL_MASK;
             if (flags & FILTER_NONZERO_BORDER) {
-                ass_copy_bitmap(&render_priv->engine, &v->bm_s, &base->bm_o);
-                if ((flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW))
-                    ass_fix_outline(&v->bm, &v->bm_s);
+                bool fix_s = (flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW);
+                if (!sx && !sy && !fix_s) {
+                    v->bm_s = base->bm_o;
+                    v->bm_s_shared = true;
+                } else {
+                    ass_copy_bitmap(&render_priv->engine, &v->bm_s, &base->bm_o);
+                    if (fix_s)
+                        ass_fix_outline(&v->bm, &v->bm_s);
+                }
+            } else if (!sx && !sy) {
+                v->bm_s = v->bm;
+                v->bm_s_shared = true;
             } else {
                 ass_copy_bitmap(&render_priv->engine, &v->bm_s, &v->bm);
             }
             v->bm_s.left += k->filter.shadow.x >> 6;
             v->bm_s.top  += k->filter.shadow.y >> 6;
-            ass_shift_bitmap(&v->bm_s, k->filter.shadow.x & SUBPIXEL_MASK,
-                             k->filter.shadow.y & SUBPIXEL_MASK);
+            if (sx || sy)
+                ass_shift_bitmap(&v->bm_s, sx, sy);
         }
         if (mutate_o)
             ass_fix_outline(&v->bm, &v->bm_o);
@@ -3786,7 +3827,7 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
             (k->bitmaps ? k->bitmap_count * sizeof(BitmapRef) : 0) +
             (!v->bm_shared ? bitmap_size(&v->bm) : 0) +
             (!v->bm_o_shared ? bitmap_size(&v->bm_o) : 0) +
-            bitmap_size(&v->bm_s);
+            (!v->bm_s_shared ? bitmap_size(&v->bm_s) : 0);
     }
 
     ASS_Rect rect, rect_o;
@@ -3822,8 +3863,14 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
         // immutable cached bitmaps directly when no pre-blur cropping is needed.
         if (gaussian && blur_fill)
             fill_blurred = ass_gaussian_blur(render_priv, &v->bm, last->bm, r2x, r2y);
-        if (!fill_blurred)
-            ass_copy_bitmap(&render_priv->engine, &v->bm, last->bm);
+        if (!fill_blurred) {
+            if (!gaussian || !blur_fill) {
+                v->bm = *last->bm;
+                v->bm_shared = true;
+            } else {
+                ass_copy_bitmap(&render_priv->engine, &v->bm, last->bm);
+            }
+        }
         v->bm.left += last->pos.x;
         v->bm.top  += last->pos.y;
     } else if (n_bm && gaussian && blur_fill) {
@@ -3853,8 +3900,17 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
     if (!bord && n_bm_o == 1 && !k->viewport_align) {
         if (gaussian)
             outline_blurred = ass_gaussian_blur(render_priv, &v->bm_o, last_o->bm_o, r2x, r2y);
-        if (!outline_blurred)
-            ass_copy_bitmap(&render_priv->engine, &v->bm_o, last_o->bm_o);
+        if (!outline_blurred) {
+            bool bm_o_immutable = !gaussian &&
+                ((flags & FILTER_FILL_IN_BORDER) || !v->bm.buffer) &&
+                !((flags & FILTER_BORDER_STYLE_3) && (flags & FILTER_NONZERO_SHADOW));
+            if (bm_o_immutable) {
+                v->bm_o = *last_o->bm_o;
+                v->bm_o_shared = true;
+            } else {
+                ass_copy_bitmap(&render_priv->engine, &v->bm_o, last_o->bm_o);
+            }
+        }
         v->bm_o.left += last_o->pos_o.x;
         v->bm_o.top  += last_o->pos_o.y;
     } else if (n_bm_o && gaussian) {
@@ -3882,23 +3938,37 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
                                   bitmaps[i].bm_o, bitmaps[i].pos_o);
     }
 
-    if (blur_fill)
+    if (blur_fill && !v->bm_shared)
         ass_synth_blur(render_priv, &v->bm, k->filter.be,
                        fill_blurred ? 0 : r2x, fill_blurred ? 0 : r2y);
-    ass_synth_blur(render_priv, &v->bm_o, k->filter.be,
-                   outline_blurred ? 0 : r2x, outline_blurred ? 0 : r2y);
+    if (!v->bm_o_shared)
+        ass_synth_blur(render_priv, &v->bm_o, k->filter.be,
+                       outline_blurred ? 0 : r2x, outline_blurred ? 0 : r2y);
 
     if (!(flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW))
         ass_fix_outline(&v->bm, &v->bm_o);
 
     if (flags & FILTER_NONZERO_SHADOW) {
+        int sx = k->filter.shadow.x & SUBPIXEL_MASK;
+        int sy = k->filter.shadow.y & SUBPIXEL_MASK;
         if (flags & FILTER_NONZERO_BORDER) {
-            ass_copy_bitmap(&render_priv->engine, &v->bm_s, &v->bm_o);
-            if ((flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW))
-                ass_fix_outline(&v->bm, &v->bm_s);
+            bool fix_s = (flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW);
+            bool late_fix_o = (flags & FILTER_FILL_IN_SHADOW) && !(flags & FILTER_FILL_IN_BORDER) &&
+                v->bm.buffer != NULL;
+            if (!sx && !sy && !fix_s && !late_fix_o) {
+                v->bm_s = v->bm_o;
+                v->bm_s_shared = true;
+            } else {
+                ass_copy_bitmap(&render_priv->engine, &v->bm_s, &v->bm_o);
+                if (fix_s)
+                    ass_fix_outline(&v->bm, &v->bm_s);
+            }
         } else if (flags & FILTER_BORDER_STYLE_3) {
             v->bm_s = v->bm_o;
             memset(&v->bm_o, 0, sizeof(v->bm_o));
+        } else if (!sx && !sy) {
+            v->bm_s = v->bm;
+            v->bm_s_shared = true;
         } else {
             ass_copy_bitmap(&render_priv->engine, &v->bm_s, &v->bm);
         }
@@ -3907,7 +3977,8 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
         // '>>' rounds toward negative infinity, '&' returns correct remainder
         v->bm_s.left += k->filter.shadow.x >> 6;
         v->bm_s.top  += k->filter.shadow.y >> 6;
-        ass_shift_bitmap(&v->bm_s, k->filter.shadow.x & SUBPIXEL_MASK, k->filter.shadow.y & SUBPIXEL_MASK);
+        if (sx || sy)
+            ass_shift_bitmap(&v->bm_s, sx, sy);
     }
 
     if ((flags & FILTER_FILL_IN_SHADOW) && !(flags & FILTER_FILL_IN_BORDER))
@@ -3920,7 +3991,9 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
 #endif
     return sizeof(CompositeHashKey) + sizeof(CompositeHashValue) +
         (k->bitmaps ? k->bitmap_count * sizeof(BitmapRef) : 0) +
-        bitmap_size(&v->bm) + bitmap_size(&v->bm_o) + bitmap_size(&v->bm_s);
+        (!v->bm_shared ? bitmap_size(&v->bm) : 0) +
+        (!v->bm_o_shared ? bitmap_size(&v->bm_o) : 0) +
+        (!v->bm_s_shared ? bitmap_size(&v->bm_s) : 0);
 }
 
 static void add_background(RenderContext *state, EventImages *event_images)
@@ -4544,6 +4617,9 @@ static void effective_cache_budgets(ASS_Renderer *priv, CacheStore *cache,
         if (grown >= 1 && priv->settings.frame_width > 0 && priv->settings.frame_height > 0) {
             ass_cache_stop_watch_returns(cache->bitmap_cache);
             ass_cache_stop_watch_returns(cache->composite_cache);
+        } else if (grown < 1) {
+            ass_cache_watch_returns(cache->bitmap_cache, 13);
+            ass_cache_watch_returns(cache->composite_cache, 13);
         }
         bitmap_max = BITMAP_CACHE_MAX_SIZE * grown;
         composite_max = COMPOSITE_CACHE_MAX_SIZE * grown;
@@ -4566,12 +4642,16 @@ static void check_cache_limits(ASS_Renderer *priv, CacheStore *cache)
     size_t bitmap_floor = BITMAP_CACHE_WARM_FLOOR;
     size_t composite_floor = COMPOSITE_CACHE_WARM_FLOOR;
     size_t outline_floor = OUTLINE_CACHE_WARM_FLOOR;
+    size_t shape_max = cache->glyph_max ? SHAPE_CACHE_MAX_SIZE : 0;
+    size_t metrics_floor = 512;
 #ifdef ASS_EVENT_THREADS
     size_t lanes = event_pool_cache_lanes(priv);
     if (lanes > 1) {
         bitmap_floor /= lanes;
         composite_floor /= lanes;
         outline_floor /= lanes;
+        shape_max /= lanes;
+        metrics_floor /= lanes;
     }
 #endif
     // An event that stopped showing would keep its composites from being evicted.
@@ -4582,20 +4662,41 @@ static void check_cache_limits(ASS_Renderer *priv, CacheStore *cache)
                         STALE_CACHE_FRAMES);
     ass_cache_cut_stale(cache->outline_cache, cache->glyph_max, outline_floor,
                         STALE_CACHE_FRAMES);
-    ass_cache_cut(cache->shape_cache, cache->glyph_max ? SHAPE_CACHE_MAX_SIZE : 0);
+    ass_cache_cut_stale(cache->shape_cache, shape_max, shape_max / 8,
+                        STALE_CACHE_FRAMES);
+    ass_cache_cut_stale(cache->metrics_cache, cache->glyph_max, metrics_floor,
+                        STALE_CACHE_FRAMES);
+    ass_cache_cut(cache->face_size_metrics_cache, cache->glyph_max ? 256 : 0);
+    ass_cache_cut_stale(cache->font_cache, cache->glyph_max ? 64 : 0, 8,
+                        STALE_CACHE_FRAMES * 4);
 
     priv->scratch_frame++;
-    if (priv->blur_scratch && priv->blur_scratch_size > 512 * 1024 &&
-        priv->scratch_frame - priv->blur_scratch_frame >= STALE_CACHE_FRAMES) {
-        ass_aligned_free(priv->blur_scratch);
-        priv->blur_scratch = NULL;
-        priv->blur_scratch_size = 0;
-    }
-    if (priv->composite_scratch && priv->composite_scratch_size > 256 * 1024 &&
-        priv->scratch_frame - priv->composite_scratch_frame >= STALE_CACHE_FRAMES) {
-        ass_aligned_free(priv->composite_scratch);
-        priv->composite_scratch = NULL;
-        priv->composite_scratch_size = 0;
+    if (priv->scratch_frame - priv->scratch_window_frame >= 32) {
+        if (priv->blur_scratch && priv->blur_scratch_size > 512 * 1024 &&
+            priv->blur_scratch_window_max <= priv->blur_scratch_size / 2) {
+            ass_aligned_free(priv->blur_scratch);
+            priv->blur_scratch = NULL;
+            priv->blur_scratch_size = 0;
+        }
+        if (priv->composite_scratch && priv->composite_scratch_size > 256 * 1024 &&
+            priv->composite_scratch_window_max <= priv->composite_scratch_size / 2) {
+            ass_aligned_free(priv->composite_scratch);
+            priv->composite_scratch = NULL;
+            priv->composite_scratch_size = 0;
+        }
+        for (int i = 0; i < 2; i++) {
+            if (priv->raster_outline[i].max_points > 8192 &&
+                priv->raster_outline_window_max <= priv->raster_outline[i].max_points / 2)
+                ass_outline_free(&priv->raster_outline[i]);
+        }
+        size_t lb_cap = priv->state.rasterizer.capacity[0] + priv->state.rasterizer.capacity[1];
+        if (lb_cap > 4096 && priv->linebuf_window_max <= lb_cap / 2)
+            ass_rasterizer_shrink(&priv->state.rasterizer);
+        priv->blur_scratch_window_max = 0;
+        priv->composite_scratch_window_max = 0;
+        priv->raster_outline_window_max = 0;
+        priv->linebuf_window_max = 0;
+        priv->scratch_window_frame = priv->scratch_frame;
     }
 }
 
@@ -4814,8 +4915,44 @@ ass_start_frame(ASS_Renderer *render_priv, ASS_Track *track,
 #endif
         update_look(render_priv);
 
-    render_priv->prev_images_root = render_priv->images_root;
-    render_priv->images_root = NULL;
+    // Snapshot previous frame metadata and release its buffers BEFORE cache trimming
+    // so frame N-1's clip buffers and cache entries do not overlap with frame N.
+#ifdef ASS_EVENT_THREADS
+    if (!render_priv->is_event_worker)
+#endif
+    {
+        size_t count = 0;
+        for (const ASS_Image *img = render_priv->images_root; img; img = img->next)
+            count++;
+        if (count > render_priv->prev_images_cap) {
+            size_t new_cap = FFMAX(count, render_priv->prev_images_cap * 2);
+            PrevImageDesc *buf = realloc(render_priv->prev_images,
+                                         new_cap * sizeof(*buf));
+            if (buf) {
+                render_priv->prev_images = buf;
+                render_priv->prev_images_cap = new_cap;
+            } else {
+                count = 0;
+            }
+        }
+        size_t idx = 0;
+        for (const ASS_Image *img = render_priv->images_root; img && idx < count; img = img->next) {
+            const ASS_ImagePriv *ip = (const ASS_ImagePriv *) img;
+            render_priv->prev_images[idx++] = (PrevImageDesc) {
+                .w = img->w,
+                .h = img->h,
+                .stride = img->stride,
+                .dst_x = img->dst_x,
+                .dst_y = img->dst_y,
+                .color = img->color,
+                .bitmap = img->bitmap,
+                .bitmap_id = ip->bitmap_id,
+            };
+        }
+        render_priv->prev_images_count = idx;
+        ass_frame_unref(render_priv->images_root);
+        render_priv->images_root = NULL;
+    }
 
     check_cache_limits(render_priv, &render_priv->cache);
 
@@ -4949,6 +5086,14 @@ static void refresh_pool_adaptive_budgets(struct ass_event_pool *pool, bool upda
             if (w) {
                 ass_cache_stop_watch_returns(w->cache.bitmap_cache);
                 ass_cache_stop_watch_returns(w->cache.composite_cache);
+            }
+        }
+    } else if (pool->bitmap_budget < BITMAP_CACHE_MAX_SIZE) {
+        for (int i = 0; i < pool->count; i++) {
+            ASS_Renderer *w = pool->workers[i].renderer;
+            if (w) {
+                ass_cache_watch_returns(w->cache.bitmap_cache, 13);
+                ass_cache_watch_returns(w->cache.composite_cache, 13);
             }
         }
     }
@@ -5687,8 +5832,15 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
 #ifdef ASS_FLE_PROFILE
         memset(worker->renderer->fle_phase_ns, 0, sizeof(priv->fle_phase_ns));
 #endif
-        if (!(occupied & (1U << worker->id)))
+        if (!(occupied & (1U << worker->id))) {
+            if (pool->cache_split) {
+                worker->renderer->cache.glyph_max = w_glyph;
+                worker->renderer->cache.bitmap_max_size = w_bitmap;
+                worker->renderer->cache.composite_max_size = w_composite;
+                check_cache_limits(worker->renderer, &worker->renderer->cache);
+            }
             continue;
+        }
         worker->renderer->look_generation = priv->look_generation;
         worker->renderer->cache.glyph_max = w_glyph;
         worker->renderer->cache.bitmap_max_size = w_bitmap;
@@ -6020,8 +6172,9 @@ fix_collisions(ASS_Renderer *render_priv, EventImages *imgs, int cnt)
  * \param i2 second image
  * \return 0 if identical, 1 if different positions, 2 if different content
  */
-static int ass_image_compare(ASS_Image *i1, ASS_Image *i2)
+static int ass_image_compare_desc(const PrevImageDesc *i1, const ASS_Image *i2)
 {
+    const ASS_ImagePriv *p2 = (const ASS_ImagePriv *) i2;
     if (i1->w != i2->w)
         return 2;
     if (i1->h != i2->h)
@@ -6030,7 +6183,7 @@ static int ass_image_compare(ASS_Image *i1, ASS_Image *i2)
         return 2;
     if (i1->color != i2->color)
         return 2;
-    if (i1->bitmap != i2->bitmap)
+    if (i1->bitmap != i2->bitmap || i1->bitmap_id != p2->bitmap_id)
         return 2;
     if (i1->dst_x != i2->dst_x)
         return 1;
@@ -6046,30 +6199,22 @@ static int ass_image_compare(ASS_Image *i1, ASS_Image *i2)
  */
 static int ass_detect_change(ASS_Renderer *priv)
 {
-    ASS_Image *img, *img2;
-    int diff;
-
-    img = priv->prev_images_root;
-    img2 = priv->images_root;
-    diff = 0;
-    while (img && diff < 2) {
-        ASS_Image *next, *next2;
-        next = img->next;
+    ASS_Image *img2 = priv->images_root;
+    int diff = 0;
+    size_t idx = 0;
+    while (idx < priv->prev_images_count && diff < 2) {
         if (img2) {
-            int d = ass_image_compare(img, img2);
+            int d = ass_image_compare_desc(&priv->prev_images[idx], img2);
             if (d > diff)
                 diff = d;
-            next2 = img2->next;
+            img2 = img2->next;
         } else {
-            // previous list is shorter
             diff = 2;
             break;
         }
-        img = next;
-        img2 = next2;
+        idx++;
     }
 
-    // is the previous list longer?
     if (img2)
         diff = 2;
 
@@ -6214,10 +6359,6 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
 
     if (detect_change)
         *detect_change = ass_detect_change(priv);
-
-    // free the previous image list
-    ass_frame_unref(priv->prev_images_root);
-    priv->prev_images_root = NULL;
 
     if (track->parser_priv->prune_delay >= 0)
         ass_prune_events(track, now - track->parser_priv->prune_delay);

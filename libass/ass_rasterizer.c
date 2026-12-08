@@ -1955,7 +1955,10 @@ bool ass_rasterizer_fill(const BitmapEngine *engine, RasterizerData *rst,
     }
     rst->size[0] = n_lines[0] + n_lines[1];
     rst->size[1] = 0;
-    return rasterizer_fill_level(engine, rst,
-                                 buf, width, height, stride,
-                                 0, n_lines, winding, clip, 0, 0, prezeroed);
+    bool ok = rasterizer_fill_level(engine, rst,
+                                    buf, width, height, stride,
+                                    0, n_lines, winding, clip, 0, 0, prezeroed);
+    if (rst->capacity[0] > 32768 || rst->capacity[1] > 32768)
+        ass_rasterizer_shrink(rst);
+    return ok;
 }

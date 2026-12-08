@@ -103,6 +103,7 @@ struct font_selector {
     ASS_FontProvider *embedded_provider;
     ASS_DefaultFontProvider default_provider_id;
     size_t provider_count;
+    size_t embedded_count;
     unsigned generation;    // changes whenever fonts come or go
 };
 
@@ -115,8 +116,10 @@ struct font_provider {
 typedef struct font_data_ft FontDataFT;
 struct font_data_ft {
     ASS_Library *lib;
+    FT_Library ftlibrary;
     FT_Face face;
     int idx;
+    int face_index;
 };
 
 static bool check_glyph_ft(void *data, uint32_t codepoint)
@@ -126,6 +129,18 @@ static bool check_glyph_ft(void *data, uint32_t codepoint)
     if (!codepoint)
         return true;
 
+    if (!fd->face) {
+        if (fd->idx < 0 || (size_t) fd->idx >= fd->lib->num_fontdata)
+            return false;
+        const ASS_Fontdata *src = &fd->lib->fontdata[fd->idx];
+        if (FT_New_Memory_Face(fd->ftlibrary, (const unsigned char *) src->data,
+                               src->size, fd->face_index, &fd->face)) {
+            fd->face = NULL;
+            return false;
+        }
+        ass_charmap_magic(fd->lib, fd->face);
+    }
+
     return !!FT_Get_Char_Index(fd->face, codepoint);
 }
 
@@ -133,7 +148,8 @@ static void destroy_font_ft(void *data)
 {
     FontDataFT *fd = (FontDataFT *)data;
 
-    FT_Done_Face(fd->face);
+    if (fd->face)
+        FT_Done_Face(fd->face);
     free(fd);
 }
 
@@ -1035,10 +1051,12 @@ static void process_fontdata(ASS_FontProvider *priv, int idx)
         ass_charmap_magic(library, face);
 
         memset(&info, 0, sizeof(ASS_FontProviderMetaData));
-        if (!get_font_info(selector->ftlibrary, face, NULL, &info)) {
+        bool got_info = get_font_info(selector->ftlibrary, face, NULL, &info);
+        // Close face immediately; check_glyph_ft reopens lazily only if fallback needs it.
+        FT_Done_Face(face);
+        if (!got_info) {
             ass_msg(library, MSGL_WARN,
                     "Error getting metadata for embedded font '%s'", name);
-            FT_Done_Face(face);
             continue;
         }
 
@@ -1046,13 +1064,14 @@ static void process_fontdata(ASS_FontProvider *priv, int idx)
 
         if (ft == NULL) {
             free_font_info(&info);
-            FT_Done_Face(face);
             continue;
         }
 
-        ft->lib  = library;
-        ft->face = face;
-        ft->idx  = idx;
+        ft->lib = library;
+        ft->ftlibrary = selector->ftlibrary;
+        ft->face = NULL;
+        ft->idx = idx;
+        ft->face_index = face_index;
 
         if (!ass_font_provider_add_font(priv, &info, NULL, face_index, ft)) {
             ass_msg(library, MSGL_WARN, "Failed to add embedded font '%s'",
@@ -1064,6 +1083,37 @@ static void process_fontdata(ASS_FontProvider *priv, int idx)
     }
 }
 
+static bool clone_embedded_fonts(ASS_FontProvider *source, ASS_FontProvider *target)
+{
+    const ASS_FontSelector *src_sel = source->parent;
+    ASS_FontSelector *dst_sel = target->parent;
+    for (int i = 0; i < src_sel->n_font; i++) {
+        const ASS_FontInfo *info = src_sel->font_infos + i;
+        if (info->provider != source)
+            continue;
+        const FontDataFT *src_ft = info->priv;
+        FontDataFT *dst_ft = calloc(1, sizeof(FontDataFT));
+        if (!dst_ft)
+            return false;
+        dst_ft->lib = dst_sel->library;
+        dst_ft->ftlibrary = dst_sel->ftlibrary;
+        dst_ft->face = NULL;
+        dst_ft->idx = src_ft->idx;
+        dst_ft->face_index = src_ft->face_index;
+        ASS_FontProviderMetaData meta = {
+            .families = info->families, .fullnames = info->fullnames,
+            .postscript_name = info->postscript_name,
+            .extended_family = info->extended_family,
+            .n_family = info->n_family, .n_fullname = info->n_fullname,
+            .style_flags = info->style_flags, .weight = info->weight,
+            .is_postscript = info->is_postscript,
+        };
+        if (!ass_font_provider_add_font(target, &meta, info->path, info->index, dst_ft))
+            return false;
+    }
+    return true;
+}
+
 /**
  * \brief Create font provider for embedded fonts. This parses the fonts known
  * to the current ASS_Library and adds them to the selector.
@@ -1072,19 +1122,27 @@ static void process_fontdata(ASS_FontProvider *priv, int idx)
  */
 static ASS_FontProvider *
 ass_embedded_fonts_add_provider(ASS_FontSelector *selector, size_t *num_emfonts,
-                                bool skip_directory)
+                                const ASS_FontSelector *source)
 {
     ASS_FontProvider *priv = ass_font_provider_new(selector, &ft_funcs, NULL);
     if (priv == NULL)
         return NULL;
 
     ASS_Library *lib = selector->library;
+    size_t start = 0;
 
-    if (!skip_directory && lib->fonts_dir && lib->fonts_dir[0]) {
+    if (source && source->embedded_provider) {
+        if (!clone_embedded_fonts(source->embedded_provider, priv)) {
+            ass_font_provider_free(priv);
+            return NULL;
+        }
+        start = source->embedded_count;
+    } else if (lib->fonts_dir && lib->fonts_dir[0]) {
         load_fonts_from_dir(lib, lib->fonts_dir);
     }
-    for (size_t i = 0; i < lib->num_fontdata; i++)
+    for (size_t i = start; i < lib->num_fontdata; i++)
         process_fontdata(priv, i);
+    selector->embedded_count = lib->num_fontdata;
     *num_emfonts = lib->num_fontdata;
 
     return priv;
@@ -1162,7 +1220,7 @@ ass_fontselect_init_clone(ASS_Library *library, FT_Library ftlibrary,
     if (path && !priv->path_default)
         goto fail;
 
-    priv->embedded_provider = ass_embedded_fonts_add_provider(priv, num_emfonts, source != NULL);
+    priv->embedded_provider = ass_embedded_fonts_add_provider(priv, num_emfonts, source);
 
     if (priv->embedded_provider == NULL) {
         ass_msg(library, MSGL_WARN, "failed to create embedded font provider");
@@ -1287,5 +1345,6 @@ size_t ass_update_embedded_fonts(ASS_FontSelector *selector, size_t num_loaded)
     size_t num_fontdata = selector->library->num_fontdata;
     for (size_t i = num_loaded; i < num_fontdata; i++)
         process_fontdata(selector->embedded_provider, i);
+    selector->embedded_count = num_fontdata;
     return num_fontdata;
 }

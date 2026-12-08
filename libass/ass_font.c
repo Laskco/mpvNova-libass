@@ -617,7 +617,7 @@ size_t ass_font_construct(void *key, void *value, void *priv)
     font->ftlibrary = render_priv->ftlibrary;
     font->n_faces = 0;
     memset(font->char_indices, 0, sizeof(font->char_indices));
-    memset(font->missing, 0, sizeof(font->missing));
+    font->missing = NULL;
     font->primary_data = NULL;
     font->primary_size = 0;
     font->uid = next_ass_font_uid();
@@ -787,6 +787,8 @@ static inline uint64_t missing_tag(const ASS_FontSelector *fontsel, uint32_t sym
 
 static inline uint64_t *missing_slot(ASS_Font *font, uint32_t symbol)
 {
+    if (!font->missing)
+        return NULL;
     return &font->missing[(symbol * 2654435761u) >> (32 - ASS_FONT_MISSING_BITS)];
 }
 
@@ -819,8 +821,8 @@ int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
             *face_index = i;
     }
 
-    uint64_t *missing = missing_slot(font, symbol);
-    uint64_t known = index ? 0 : *missing;
+    uint64_t *missing = index ? NULL : missing_slot(font, symbol);
+    uint64_t known = missing ? *missing : 0;
     if (known && (known >> 8) == (missing_tag(fontsel, symbol, font->n_faces) >> 8)) {
         *face_index = (int) (known & 0xff) - 1;
         if (*face_index >= 0) {
@@ -864,8 +866,12 @@ int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
             }
         }
         if (index == 0) {
-            *missing = missing_tag(fontsel, symbol, font->n_faces) |
-                       (uint64_t) (face_idx + 1);
+            if (!font->missing)
+                font->missing = calloc(1 << ASS_FONT_MISSING_BITS, sizeof(*font->missing));
+            missing = missing_slot(font, symbol);
+            if (missing)
+                *missing = missing_tag(fontsel, symbol, font->n_faces) |
+                           (uint64_t) (face_idx + 1);
         }
     }
 
@@ -929,6 +935,7 @@ void ass_font_clear(ASS_Font *font)
             hb_font_destroy(font->hb_fonts[i]);
         free(font->char_indices[i]);
     }
+    free(font->missing);
     free((char *) font->desc.family.str);
 }
 

@@ -228,42 +228,52 @@ void ass_gaussian_blur_bounds(double r2, int blur_mode, int *padding, int *align
     *alignment = 1 << blur.level;
 }
 
-static bool blur_buffer_fits(uint64_t w, uint64_t h, int stripe_width,
-                             uint64_t capacity)
-{
-    uint64_t stride = (w + stripe_width - 1) & ~(uint64_t) (stripe_width - 1);
-    return stride && h <= capacity / sizeof(int16_t) / stride;
-}
-
-static bool can_reuse_blur_output(const BlurMethod *blur_x, const BlurMethod *blur_y,
-                                  uint32_t w, uint32_t h, uint32_t end_w, uint32_t end_h,
-                                  int stripe_width, uint64_t capacity)
+static bool blur_pass_sizes(const BlurMethod *blur_x, const BlurMethod *blur_y,
+                            uint32_t w, uint32_t h, uint32_t end_w, uint32_t end_h,
+                            int stripe_width, uint64_t *max_even_out,
+                            uint64_t *max_odd_out)
 {
     const BlurMethod *blur[2] = {blur_x, blur_y};
     uint64_t dim[2] = {w, h};
+    uint64_t stride0 = (dim[0] + stripe_width - 1) & ~(uint64_t) (stripe_width - 1);
+    uint64_t max_even = stride0 * dim[1];
+    uint64_t max_odd = 0;
     int index = 0;
 
-    // Check every odd pass, including rounded tail lanes, before allocating output.
     for (int axis = 1; axis >= 0; axis--)
         for (int i = 0; i < blur[axis]->level; i++) {
             dim[axis] = (dim[axis] + 5) >> 1;
             index ^= 1;
-            if (index && !blur_buffer_fits(dim[0], dim[1], stripe_width, capacity))
-                return false;
+            uint64_t elems = ((dim[0] + stripe_width - 1) & ~(uint64_t) (stripe_width - 1)) * dim[1];
+            if (index) {
+                if (elems > max_odd) max_odd = elems;
+            } else {
+                if (elems > max_even) max_even = elems;
+            }
         }
     for (int axis = 0; axis < 2; axis++) {
         dim[axis] += 2 * blur[axis]->radius;
         index ^= 1;
-        if (index && !blur_buffer_fits(dim[0], dim[1], stripe_width, capacity))
-            return false;
+        uint64_t elems = ((dim[0] + stripe_width - 1) & ~(uint64_t) (stripe_width - 1)) * dim[1];
+        if (index) {
+            if (elems > max_odd) max_odd = elems;
+        } else {
+            if (elems > max_even) max_even = elems;
+        }
     }
     for (int axis = 0; axis < 2; axis++)
         for (int i = 0; i < blur[axis]->level; i++) {
             dim[axis] = 2 * dim[axis] + 4;
             index ^= 1;
-            if (index && !blur_buffer_fits(dim[0], dim[1], stripe_width, capacity))
-                return false;
+            uint64_t elems = ((dim[0] + stripe_width - 1) & ~(uint64_t) (stripe_width - 1)) * dim[1];
+            if (index) {
+                if (elems > max_odd) max_odd = elems;
+            } else {
+                if (elems > max_even) max_even = elems;
+            }
         }
+    *max_even_out = max_even;
+    *max_odd_out = max_odd;
     return !index && dim[0] == end_w && dim[1] == end_h;
 }
 
@@ -964,30 +974,41 @@ bool ass_gaussian_blur(ASS_Renderer *renderer, Bitmap *bm, const Bitmap *src,
     uint64_t output_stride = ((uint64_t) end_w + alignment - 1) & ~(uint64_t) (alignment - 1);
     // ass_alloc_bitmap reserves an extra alignment unit after the last row.
     uint64_t output_capacity = output_stride * end_h + alignment;
-    bool reuse_output = (blur_x.level || blur_y.level) &&
-        can_reuse_blur_output(&blur_x, &blur_y, w, h, end_w, end_h,
-                              stripe_width, output_capacity);
-    size_t bytes = (reuse_output ? 2 : 4) * size;
+    uint64_t max_even = size, max_odd = size;
+    bool passes_match = blur_pass_sizes(&blur_x, &blur_y, w, h, end_w, end_h,
+                                        stripe_width, &max_even, &max_odd);
+    if (!passes_match) {
+        max_even = size;
+        max_odd = size;
+    }
+    bool reuse_output = (blur_x.level || blur_y.level) && passes_match &&
+        max_odd <= output_capacity / sizeof(int16_t);
+    size_t bytes = (size_t) (reuse_output ? max_even : max_even + max_odd) * sizeof(int16_t);
     // Each event worker owns its renderer and scratch; never share this buffer.
-    size_t scratch_limit = (renderer->experimental_edges ? 24 : 16) * 1024 * 1024;
+    size_t scratch_limit = 8 * 1024 * 1024;
 #ifdef ASS_EVENT_THREADS
     if (renderer->is_event_worker)
-        scratch_limit = 16 * 1024 * 1024;
+        scratch_limit = 4 * 1024 * 1024;
 #endif
     bool borrowed = bytes <= scratch_limit;
     if (borrowed && bytes > renderer->blur_scratch_size) {
         size_t capacity = ass_align(64 * 1024, bytes);
+        ass_aligned_free(renderer->blur_scratch);
+        renderer->blur_scratch = NULL;
+        renderer->blur_scratch_size = 0;
         void *buffer = ass_aligned_alloc(2 * stripe_width, capacity, false);
         if (buffer) {
-            ass_aligned_free(renderer->blur_scratch);
             renderer->blur_scratch = buffer;
             renderer->blur_scratch_size = capacity;
         } else {
             borrowed = false;
         }
     }
-    if (borrowed)
+    if (borrowed) {
         renderer->blur_scratch_frame = renderer->scratch_frame;
+        if (bytes > renderer->blur_scratch_window_max)
+            renderer->blur_scratch_window_max = bytes;
+    }
     int16_t *tmp = borrowed ? renderer->blur_scratch :
         ass_aligned_alloc(2 * stripe_width, bytes, false);
     if (!tmp)
@@ -1003,7 +1024,7 @@ bool ass_gaussian_blur(ASS_Renderer *renderer, Bitmap *bm, const Bitmap *src,
         if (!borrowed) ass_aligned_free(tmp);
         return false;
     }
-    int16_t *buf[2] = {tmp, reuse_output ? (int16_t *) bm->buffer : tmp + size};
+    int16_t *buf[2] = {tmp, reuse_output ? (int16_t *) bm->buffer : tmp + max_even};
     int index = 0;
 
     for (int i = 0; i < blur_y.level; i++) {

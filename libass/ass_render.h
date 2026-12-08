@@ -65,7 +65,16 @@ typedef struct {
     void *source;               // the cache value its bitmap belongs to, held
     unsigned char *buffer;
     size_t ref_count;
+    uint64_t bitmap_id;
 } ASS_ImagePriv;
+
+typedef struct {
+    int w, h, stride;
+    int dst_x, dst_y;
+    uint32_t color;
+    const unsigned char *bitmap;
+    uint64_t bitmap_id;
+} PrevImageDesc;
 
 typedef struct {
     int frame_width;
@@ -370,7 +379,9 @@ struct ass_renderer {
     bool next_look_ok;
 
     ASS_Image *images_root;     // rendering result is stored here
-    ASS_Image *prev_images_root;
+    PrevImageDesc *prev_images; // lightweight snapshot of previous frame for ass_detect_change
+    size_t prev_images_count;
+    size_t prev_images_cap;
 
     EventImages *eimg;          // temporary buffer for sorting rendered events
     int eimg_size;              // allocated buffer size
@@ -409,13 +420,18 @@ struct ass_renderer {
 #endif
     int experimental_edges;
     ASS_Outline raster_outline[2];
+    size_t raster_outline_window_max;
+    size_t linebuf_window_max;
     void *blur_scratch;
     size_t blur_scratch_size;
+    size_t blur_scratch_window_max;
     unsigned blur_scratch_frame;
     void *composite_scratch;
     size_t composite_scratch_size;
+    size_t composite_scratch_window_max;
     unsigned composite_scratch_frame;
     unsigned scratch_frame;
+    unsigned scratch_window_frame;
     BlurMethodCacheEntry blur_methods[8];
     unsigned blur_method_next;
     uint64_t last_event_render_ns;

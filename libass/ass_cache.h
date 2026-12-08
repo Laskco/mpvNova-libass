@@ -33,7 +33,8 @@ typedef uint64_t ass_hashcode;
 typedef struct composite_hash_value {
     Bitmap bm, bm_o, bm_s;
     struct composite_hash_value *base;
-    bool bm_shared, bm_o_shared;
+    uint64_t id;
+    bool bm_shared, bm_o_shared, bm_s_shared;
 } CompositeHashValue;
 
 typedef struct {

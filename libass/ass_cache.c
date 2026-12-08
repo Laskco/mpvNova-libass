@@ -211,7 +211,8 @@ static void composite_destruct(void *key, void *value)
         ass_free_bitmap(&v->bm);
     if (!v->bm_o_shared)
         ass_free_bitmap(&v->bm_o);
-    ass_free_bitmap(&v->bm_s);
+    if (!v->bm_s_shared)
+        ass_free_bitmap(&v->bm_s);
     ass_cache_dec_ref(v->base);
     const BitmapRef *bitmaps = composite_bitmaps(k);
     for (size_t i = 0; i < k->bitmap_count; i++) {
@@ -439,11 +440,12 @@ static bool event_key_move(void *dst, void *src)
         return true;
 
     *d = *s;
-    d->effect.str = ass_copy_string(s->effect);
+    d->effect.str = s->effect.len ? ass_copy_string(s->effect) : "";
     d->text.str = ass_copy_string(s->text);
     if (d->effect.str && d->text.str)
         return true;
-    free((char *) d->effect.str);
+    if (s->effect.len)
+        free((char *) d->effect.str);
     free((char *) d->text.str);
     return false;
 }
@@ -453,7 +455,8 @@ static void event_destruct(void *key, void *value)
     EventHashKey *k = key;
     EventHashValue *v = value;
     ass_frame_unref(v->imgs);
-    free((char *) k->effect.str);
+    if (k->effect.len)
+        free((char *) k->effect.str);
     free((char *) k->text.str);
 }
 
@@ -538,14 +541,43 @@ static void cache_grow(Cache *cache)
 
 static void cache_maybe_shrink_empty(Cache *cache)
 {
-    if (cache->n_items || cache->buckets <= cache->initial_buckets)
+    if (cache->buckets <= cache->initial_buckets)
         return;
-    CacheItem **new_map = calloc(cache->initial_buckets, sizeof(CacheItem *));
+    if (!cache->n_items) {
+        CacheItem **new_map = calloc(cache->initial_buckets, sizeof(CacheItem *));
+        if (!new_map)
+            return;
+        free(cache->map);
+        cache->map = new_map;
+        cache->buckets = cache->initial_buckets;
+        return;
+    }
+    if (cache->n_items * 4 >= cache->buckets)
+        return;
+    unsigned new_buckets = cache->buckets;
+    while (new_buckets > cache->initial_buckets && cache->n_items * 4 < new_buckets)
+        new_buckets >>= 1;
+    if (new_buckets == cache->buckets)
+        return;
+    CacheItem **new_map = calloc(new_buckets, sizeof(CacheItem *));
     if (!new_map)
         return;
+    for (unsigned i = 0; i < cache->buckets; i++) {
+        CacheItem *item = cache->map[i];
+        while (item) {
+            CacheItem *next = item->next;
+            unsigned bucket = cache_bucket(item->hash, new_buckets);
+            if (new_map[bucket])
+                new_map[bucket]->prev = &item->next;
+            item->prev = &new_map[bucket];
+            item->next = new_map[bucket];
+            new_map[bucket] = item;
+            item = next;
+        }
+    }
     free(cache->map);
     cache->map = new_map;
-    cache->buckets = cache->initial_buckets;
+    cache->buckets = new_buckets;
 }
 
 #define CACHE_ALIGN 8
@@ -712,9 +744,12 @@ void ass_cache_use(void *value)
 
 bool ass_cache_watch_returns(Cache *cache, unsigned slots_log2)
 {
+    unsigned mask = (1u << slots_log2) - 1;
+    if (cache->evicted && cache->evicted_mask == mask)
+        return true;
     free(cache->evicted);
     cache->evicted = calloc(1u << slots_log2, sizeof(*cache->evicted));
-    cache->evicted_mask = cache->evicted ? (1u << slots_log2) - 1 : 0;
+    cache->evicted_mask = cache->evicted ? mask : 0;
     cache->returned = 0;
     return cache->evicted != NULL;
 }

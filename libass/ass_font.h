@@ -51,8 +51,8 @@ struct ass_font {
     // Per-face glyph index cache: (uint64_t) symbol << 32 | (glyph_index + 1)
     uint64_t *char_indices[ASS_FONT_MAX_FACES];
     int n_faces;
-    // Codepoints no face has, so the fallback search can be skipped
-    uint64_t missing[1 << ASS_FONT_MISSING_BITS];
+    // Codepoints no face has, so the fallback search can be skipped (allocated lazily)
+    uint64_t *missing;
     // Immutable embedded backing data; NULL for unverified providers.
     const char *primary_data;
     size_t primary_size;

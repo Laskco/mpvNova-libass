@@ -413,6 +413,19 @@ static int parse_ycbcr_matrix(char *str)
     } else if (ass_strcasecmp(tname, #name) == 0) { \
         target->name = func(token);
 
+#define OPTSTRVAL(name) \
+    } else if (ass_strcasecmp(tname, #name) == 0) { \
+        if (*token == '\0') { \
+            free(target->name); \
+            target->name = NULL; \
+        } else { \
+            char *new_str = strdup(token); \
+            if (new_str) { \
+                free(target->name); \
+                target->name = new_str; \
+            } \
+        }
+
 #define STRVAL(name) \
     } else if (ass_strcasecmp(tname, #name) == 0) { \
         char *new_str = strdup(token); \
@@ -517,8 +530,8 @@ static int process_event_tail(ASS_Track *track, ASS_Event *event,
         PARSE_START
             INTVAL(Layer)
             STYLEVAL(Style)
-            STRVAL(Name)
-            STRVAL(Effect)
+            OPTSTRVAL(Name)
+            OPTSTRVAL(Effect)
             INTVAL(MarginL)
             INTVAL(MarginR)
             INTVAL(MarginV)
@@ -1092,12 +1105,12 @@ static int decode_font(ASS_Track *track)
         ass_msg(track->library, MSGL_ERR, "Bad encoded data size");
         goto error_decode_font;
     }
-    buf = malloc(size / 4 * 3 + FFMAX(size % 4, 1) - 1);
-    if (!buf)
+    if (size == 0)
         goto error_decode_font;
+    // Decode in-place: decode_chars writes 3 bytes per 4 bytes read (q <= p).
+    buf = (unsigned char *) track->parser_priv->fontdata;
     q = buf;
-    for (i = 0, p = (unsigned char *) track->parser_priv->fontdata;
-         i < size / 4; i++, p += 4) {
+    for (i = 0, p = buf; i < size / 4; i++, p += 4) {
         q = decode_chars(p, q, 4);
     }
     if (size % 4 == 2) {
@@ -1114,7 +1127,6 @@ static int decode_font(ASS_Track *track)
     }
 
 error_decode_font:
-    free(buf);
     reset_embedded_font_parsing(track->parser_priv);
     return 0;
 }
@@ -1148,8 +1160,12 @@ static int process_fonts_line(ASS_Track *track, char *str)
         goto mem_fail;
     } else if (track->parser_priv->fontdata_used + len >
                track->parser_priv->fontdata_size) {
-        size_t new_size =
-                track->parser_priv->fontdata_size + FFMAX(len, 100 * 1024);
+        size_t need = track->parser_priv->fontdata_used + len;
+        size_t cur = track->parser_priv->fontdata_size;
+        size_t grow = cur ? FFMIN(cur, (size_t) 4 * 1024 * 1024) : 100 * 1024;
+        if (cur > SIZE_MAX - grow)
+            goto mem_fail;
+        size_t new_size = FFMAX(need, cur + grow);
         if (!ASS_REALLOC_ARRAY(track->parser_priv->fontdata, new_size))
             goto mem_fail;
         track->parser_priv->fontdata_size = new_size;
@@ -1375,6 +1391,13 @@ void ass_flush_events(ASS_Track *track)
         for (eid = 0; eid < track->n_events; eid++)
             ass_free_event(track, eid);
         track->n_events = 0;
+        if (track->max_events > 1024) {
+            ASS_Event *shrunk = realloc(track->events, 256 * sizeof(*track->events));
+            if (shrunk) {
+                track->events = shrunk;
+                track->max_events = 256;
+            }
+        }
     }
     free(track->parser_priv->read_order_bitmap);
     track->parser_priv->read_order_bitmap = NULL;
@@ -1419,6 +1442,14 @@ void ass_prune_events(ASS_Track *track, long long deadline)
         }
     }
     track->n_events = n_kept;
+    if (track->max_events > 1024 && n_kept < track->max_events / 4) {
+        int new_max = FFMAX(n_kept * 2, 256);
+        ASS_Event *shrunk = realloc(track->events, (size_t) new_max * sizeof(*track->events));
+        if (shrunk) {
+            track->events = shrunk;
+            track->max_events = new_max;
+        }
+    }
 }
 
 #ifdef CONFIG_ICONV
