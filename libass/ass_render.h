@@ -67,6 +67,7 @@ typedef struct {
     unsigned char *buffer;
     size_t ref_count;
     uint64_t bitmap_id;
+    ASS_Renderer *pool_owner;
 } ASS_ImagePriv;
 
 typedef struct {
@@ -385,6 +386,13 @@ struct ass_renderer {
     PrevImageDesc *prev_images; // lightweight snapshot of previous frame for ass_detect_change
     size_t prev_images_count;
     size_t prev_images_cap;
+    size_t prev_images_window_max;
+    bool prev_images_valid;
+    ASS_ImagePriv *image_free_list;
+    size_t image_free_count;
+    size_t image_free_window_min;
+    uint64_t bitmap_id_prefix;
+    uint64_t next_bitmap_seq;
 
     EventImages *eimg;          // temporary buffer for sorting rendered events
     int eimg_size;              // allocated buffer size

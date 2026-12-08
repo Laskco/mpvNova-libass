@@ -200,6 +200,12 @@ ASS_Renderer *ass_renderer_init(ASS_Library *library)
 
     priv->cache.glyph_max = GLYPH_CACHE_MAX;
     priv->cache.growth = 1;
+    priv->prev_images_valid = true;
+    {
+        static uint32_t next_renderer_uid = 1;
+        uint32_t uid = __atomic_fetch_add(&next_renderer_uid, 1, __ATOMIC_RELAXED);
+        priv->bitmap_id_prefix = (uint64_t) uid << 40;
+    }
 
     if (!render_context_init(&priv->state, priv))
         goto fail;
@@ -221,6 +227,16 @@ fail:
     ass_renderer_done(priv);
 
     return NULL;
+}
+
+static void drain_image_free_list(ASS_Renderer *render_priv, size_t keep)
+{
+    while (render_priv->image_free_list && render_priv->image_free_count > keep) {
+        ASS_ImagePriv *node = render_priv->image_free_list;
+        render_priv->image_free_list = (ASS_ImagePriv *) node->result.next;
+        render_priv->image_free_count--;
+        free(node);
+    }
 }
 
 void ass_renderer_done(ASS_Renderer *render_priv)
@@ -247,6 +263,8 @@ void ass_renderer_done(ASS_Renderer *render_priv)
     ass_cache_done(render_priv->cache.shape_cache);
     ass_cache_done(render_priv->cache.font_cache);
 
+    drain_image_free_list(render_priv, 0);
+
     if (render_priv->fontselect)
         ass_fontselect_free(render_priv->fontselect);
     if (render_priv->ftlibrary)
@@ -268,23 +286,54 @@ void ass_renderer_done(ASS_Renderer *render_priv)
     free(render_priv);
 }
 
-static uint64_t next_bitmap_id_counter = 1;
+#define IMAGE_FREE_LIST_CAP 2048
 
-static inline uint64_t next_unique_bitmap_id(void)
+static inline uint64_t next_unique_bitmap_id(ASS_Renderer *render_priv)
 {
-    return __atomic_fetch_add(&next_bitmap_id_counter, 1, __ATOMIC_RELAXED);
+    return render_priv->bitmap_id_prefix |
+        (++render_priv->next_bitmap_seq & ((1ULL << 40) - 1));
+}
+
+static inline ASS_ImagePriv *alloc_image_priv(ASS_Renderer *render_priv)
+{
+    if (render_priv->image_free_list) {
+        ASS_ImagePriv *img = render_priv->image_free_list;
+        render_priv->image_free_list = (ASS_ImagePriv *) img->result.next;
+        render_priv->image_free_count--;
+        if (render_priv->image_free_count < render_priv->image_free_window_min)
+            render_priv->image_free_window_min = render_priv->image_free_count;
+        return img;
+    }
+    render_priv->image_free_window_min = 0;
+    ASS_ImagePriv *img = malloc(sizeof(ASS_ImagePriv));
+    if (img)
+        img->pool_owner = render_priv;
+    return img;
+}
+
+static inline void release_image_priv(ASS_ImagePriv *priv)
+{
+    ASS_Renderer *owner = priv->pool_owner;
+    if (owner && owner->image_free_count < IMAGE_FREE_LIST_CAP) {
+        priv->result.next = (ASS_Image *) owner->image_free_list;
+        owner->image_free_list = priv;
+        owner->image_free_count++;
+    } else {
+        free(priv);
+    }
 }
 
 /**
  * \brief Create a new ASS_Image
  * Parameters are the same as ASS_Image fields.
  */
-static ASS_Image *my_draw_bitmap(unsigned char *bitmap, int bitmap_w,
+static ASS_Image *my_draw_bitmap(ASS_Renderer *render_priv,
+                                 unsigned char *bitmap, int bitmap_w,
                                  int bitmap_h, int stride, int dst_x,
                                  int dst_y, uint32_t color,
                                  CompositeHashValue *source)
 {
-    ASS_ImagePriv *img = malloc(sizeof(ASS_ImagePriv));
+    ASS_ImagePriv *img = alloc_image_priv(render_priv);
     if (!img) {
         if (!source)
             ass_aligned_free(bitmap);
@@ -303,15 +352,15 @@ static ASS_Image *my_draw_bitmap(unsigned char *bitmap, int bitmap_w,
     ass_cache_inc_ref(source);
     img->buffer = source ? NULL : bitmap;
     img->ref_count = 0;
-    img->bitmap_id = source ? source->id : next_unique_bitmap_id();
+    img->bitmap_id = source ? source->id : next_unique_bitmap_id(render_priv);
 
     return &img->result;
 }
 
 // A copy of `img` whose bitmap `holder`, a cache value, keeps alive.
-static ASS_Image *clone_image(const ASS_Image *img, void *holder)
+static ASS_Image *clone_image(ASS_Renderer *render_priv, const ASS_Image *img, void *holder)
 {
-    ASS_ImagePriv *clone = malloc(sizeof(ASS_ImagePriv));
+    ASS_ImagePriv *clone = alloc_image_priv(render_priv);
     if (!clone)
         return NULL;
     clone->result = *img;
@@ -475,7 +524,7 @@ static ASS_Image **render_glyph_i(RenderContext *state,
         // split up into left and right for karaoke, if needed
         if (lbrk > r[j].x0) {
             if (lbrk > r[j].x1) lbrk = r[j].x1;
-            img = my_draw_bitmap(bm->buffer + r[j].y0 * bm->stride + r[j].x0,
+            img = my_draw_bitmap(state->renderer, bm->buffer + r[j].y0 * bm->stride + r[j].x0,
                                  lbrk - r[j].x0, r[j].y1 - r[j].y0, bm->stride,
                                  dst_x + r[j].x0, dst_y + r[j].y0, color, source);
             if (!img) break;
@@ -485,7 +534,7 @@ static ASS_Image **render_glyph_i(RenderContext *state,
         }
         if (lbrk < r[j].x1) {
             if (lbrk < r[j].x0) lbrk = r[j].x0;
-            img = my_draw_bitmap(bm->buffer + r[j].y0 * bm->stride + lbrk,
+            img = my_draw_bitmap(state->renderer, bm->buffer + r[j].y0 * bm->stride + lbrk,
                                  r[j].x1 - lbrk, r[j].y1 - r[j].y0, bm->stride,
                                  dst_x + lbrk, dst_y + r[j].y0, color2, source);
             if (!img) break;
@@ -562,7 +611,7 @@ render_glyph(RenderContext *state, Bitmap *bm, int dst_x, int dst_y,
     if (brk > b_x0) {           // draw left part
         if (brk > b_x1)
             brk = b_x1;
-        img = my_draw_bitmap(bm->buffer + bm->stride * b_y0 + b_x0,
+        img = my_draw_bitmap(render_priv, bm->buffer + bm->stride * b_y0 + b_x0,
                              brk - b_x0, b_y1 - b_y0, bm->stride,
                              dst_x + b_x0, dst_y + b_y0, color, source);
         if (!img) return tail;
@@ -573,7 +622,7 @@ render_glyph(RenderContext *state, Bitmap *bm, int dst_x, int dst_y,
     if (brk < b_x1) {           // draw right part
         if (brk < b_x0)
             brk = b_x0;
-        img = my_draw_bitmap(bm->buffer + bm->stride * b_y0 + brk,
+        img = my_draw_bitmap(render_priv, bm->buffer + bm->stride * b_y0 + brk,
                              b_x1 - brk, b_y1 - b_y0, bm->stride,
                              dst_x + brk, dst_y + b_y0, color2, source);
         if (!img) return tail;
@@ -947,10 +996,11 @@ static bool clip_mask_preserves_src(const uint8_t *src, ptrdiff_t src_stride,
 // Rotated lettering can occupy a thin diagonal of a large transparent bitmap.
 // Keep at most eight horizontal strips, and only split when it saves enough
 // masking and upload work to pay for the extra draw calls.
-static ASS_Image *clip_sparse_strips(const BitmapEngine *engine, ASS_Image *cur,
+static ASS_Image *clip_sparse_strips(ASS_Renderer *render_priv, ASS_Image *cur,
                                      int x, int y, int w, int h, int left, int top,
                                      const uint8_t *mask, ptrdiff_t mask_stride)
 {
+    const BitmapEngine *engine = &render_priv->engine;
     if (w < 192 || h < 96 || (int64_t) w * h < 65536)
         return NULL;
     ASS_Rect strips[8];
@@ -1005,12 +1055,12 @@ static ASS_Image *clip_sparse_strips(const BitmapEngine *engine, ASS_Image *cur,
         ASS_Image *img;
         if (priv->source &&
             clip_mask_preserves_src(s_ptr, cur->stride, m_ptr, mask_stride, sw, sh, false)) {
-            img = my_draw_bitmap((unsigned char *) s_ptr, sw, sh, cur->stride,
+            img = my_draw_bitmap(render_priv, (unsigned char *) s_ptr, sw, sh, cur->stride,
                                  left + r.x_min, top + r.y_min, cur->color, priv->source);
         } else {
             unsigned stride = ass_align(align, sw);
             uint8_t *buf = ass_aligned_alloc(align, (size_t) stride * sh + align, false);
-            img = buf ? my_draw_bitmap(buf, sw, sh, stride, left + r.x_min,
+            img = buf ? my_draw_bitmap(render_priv, buf, sw, sh, stride, left + r.x_min,
                                        top + r.y_min, cur->color, NULL) : NULL;
             if (img)
                 engine->mul_bitmaps(buf, stride, s_ptr, cur->stride, m_ptr, mask_stride, sw, sh);
@@ -1029,9 +1079,11 @@ static ASS_Image *clip_sparse_strips(const BitmapEngine *engine, ASS_Image *cur,
     ASS_ImagePriv *replacement = (ASS_ImagePriv *) first;
     ass_cache_dec_ref(priv->source);
     ass_aligned_free(priv->buffer);
+    ASS_Renderer *orig_owner = priv->pool_owner;
     *priv = *replacement;
+    priv->pool_owner = orig_owner;
     if (last == first) last = cur;
-    free(replacement);
+    release_image_priv(replacement);
     return last;
 }
 
@@ -1149,7 +1201,7 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
 
             // Allocate new buffer and add to free list
             unsigned ns = ass_align(align, w);
-            ASS_Image *last = clip_sparse_strips(&render_priv->engine, cur, aleft, atop,
+            ASS_Image *last = clip_sparse_strips(render_priv, cur, aleft, atop,
                                                  w, h, left, top,
                                                  bbuffer + (ptrdiff_t) btop * bs + bleft, bs);
             if (last) {
@@ -1184,7 +1236,7 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
 
         ASS_ImagePriv *priv = (ASS_ImagePriv *) cur;
         priv->buffer = cur->bitmap = nbuffer;
-        priv->bitmap_id = next_unique_bitmap_id();
+        priv->bitmap_id = next_unique_bitmap_id(render_priv);
         ass_cache_dec_ref(priv->source);
         priv->source = NULL;
     }
@@ -3947,7 +3999,7 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
     CompositeHashKey *k = key;
     CompositeHashValue *v = value;
     memset(v, 0, sizeof(*v));
-    v->id = next_unique_bitmap_id();
+    v->id = next_unique_bitmap_id(render_priv);
 
     if (ctx->base) {
         CompositeHashValue *base = (CompositeHashValue *) ctx->base;
@@ -4204,7 +4256,7 @@ static void add_background(RenderContext *state, EventImages *event_images)
     memset(nbuffer, 0xFF, w * h);
     uint32_t clr = state->c[3];
     ass_apply_fade(&clr, state->fade);
-    ASS_Image *img = my_draw_bitmap(nbuffer, w, h, w, left, top,
+    ASS_Image *img = my_draw_bitmap(render_priv, nbuffer, w, h, w, left, top,
                                     clr, NULL);
     if (img) {
         img->next = event_images->imgs;
@@ -4752,7 +4804,7 @@ ass_render_event(RenderContext *state, ASS_Event *event,
         void *composite = ((ASS_ImagePriv *) img)->source;
         if (composite)
             ass_cache_use(composite);
-        ASS_Image *clone = clone_image(img, v);
+        ASS_Image *clone = clone_image(render_priv, img, v);
         if (!clone) {
             while (head)
                 head = ass_free_image(head);
@@ -4894,10 +4946,28 @@ static void check_cache_limits(ASS_Renderer *priv, CacheStore *cache)
         size_t lb_cap = priv->state.rasterizer.capacity[0] + priv->state.rasterizer.capacity[1];
         if (lb_cap > 4096 && priv->linebuf_window_max <= lb_cap / 2)
             ass_rasterizer_shrink(&priv->state.rasterizer);
+        if (priv->prev_images && priv->prev_images_cap > 256 &&
+            priv->prev_images_window_max <= priv->prev_images_cap / 2) {
+            size_t new_cap = FFMAX(priv->prev_images_count, (size_t) 256);
+            if (new_cap < priv->prev_images_cap) {
+                PrevImageDesc *shrunk = realloc(priv->prev_images, new_cap * sizeof(*shrunk));
+                if (shrunk) {
+                    priv->prev_images = shrunk;
+                    priv->prev_images_cap = new_cap;
+                }
+            }
+        }
+        if (priv->image_free_window_min > 64 && priv->image_free_count > 64) {
+            size_t excess = priv->image_free_window_min - 64;
+            size_t keep = priv->image_free_count > excess ? priv->image_free_count - excess : 64;
+            drain_image_free_list(priv, FFMAX(keep, (size_t) 64));
+        }
         priv->blur_scratch_window_max = 0;
         priv->composite_scratch_window_max = 0;
         priv->raster_outline_window_max = 0;
         priv->linebuf_window_max = 0;
+        priv->prev_images_window_max = 0;
+        priv->image_free_window_min = priv->image_free_count;
         priv->scratch_window_frame = priv->scratch_frame;
     }
 }
@@ -5117,41 +5187,13 @@ ass_start_frame(ASS_Renderer *render_priv, ASS_Track *track,
 #endif
         update_look(render_priv);
 
-    // Snapshot previous frame metadata and release its buffers BEFORE cache trimming
-    // so frame N-1's clip buffers and cache entries do not overlap with frame N.
+    // Release previous frame buffers BEFORE cache trimming so frame N-1's clip
+    // buffers and cache entries do not overlap with frame N. Previous frame
+    // metadata was already recorded in prev_images during the prior frame's concat.
 #ifdef ASS_EVENT_THREADS
     if (!render_priv->is_event_worker)
 #endif
     {
-        size_t count = 0;
-        for (const ASS_Image *img = render_priv->images_root; img; img = img->next)
-            count++;
-        if (count > render_priv->prev_images_cap) {
-            size_t new_cap = FFMAX(count, render_priv->prev_images_cap * 2);
-            PrevImageDesc *buf = realloc(render_priv->prev_images,
-                                         new_cap * sizeof(*buf));
-            if (buf) {
-                render_priv->prev_images = buf;
-                render_priv->prev_images_cap = new_cap;
-            } else {
-                count = 0;
-            }
-        }
-        size_t idx = 0;
-        for (const ASS_Image *img = render_priv->images_root; img && idx < count; img = img->next) {
-            const ASS_ImagePriv *ip = (const ASS_ImagePriv *) img;
-            render_priv->prev_images[idx++] = (PrevImageDesc) {
-                .w = img->w,
-                .h = img->h,
-                .stride = img->stride,
-                .dst_x = img->dst_x,
-                .dst_y = img->dst_y,
-                .color = img->color,
-                .bitmap = img->bitmap,
-                .bitmap_id = ip->bitmap_id,
-            };
-        }
-        render_priv->prev_images_count = idx;
         ass_frame_unref(render_priv->images_root);
         render_priv->images_root = NULL;
     }
@@ -5383,6 +5425,7 @@ static void restore_serial_cache_limits(struct ass_event_pool *pool)
             ass_cache_empty(worker->cache.face_size_metrics_cache);
             ass_cache_empty(worker->cache.metrics_cache);
             ass_cache_empty(worker->cache.font_cache);
+            drain_image_free_list(worker, 0);
         }
         pool->cache_split = false;
         if (pool->adaptive_default) {
@@ -5395,7 +5438,13 @@ static void restore_serial_cache_limits(struct ass_event_pool *pool)
 static inline unsigned event_worker_lane(const struct ass_event_pool *pool,
                                          const ASS_Event *event)
 {
-    return ((unsigned) event->ReadOrder >> pool->lane_shift) % (pool->count + 1);
+    unsigned v = (unsigned) event->ReadOrder >> pool->lane_shift;
+    unsigned n = (unsigned) pool->count + 1;
+    if (n == 4)
+        return v & 3U;
+    if (n == 2)
+        return v & 1U;
+    return v % n;
 }
 
 static inline int lane_pop_head(LaneDeque *d)
@@ -6233,9 +6282,13 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
             priv->fle_phase_ns[p] += pool->workers[i].renderer->fle_phase_ns[p];
 #endif
     int cnt = 0;
-    for (int i = 0; i < active; i++)
-        if (priv->eimg[i].event)
-            priv->eimg[cnt++] = priv->eimg[i];
+    for (int i = 0; i < active; i++) {
+        if (priv->eimg[i].event) {
+            if (cnt != i)
+                priv->eimg[cnt] = priv->eimg[i];
+            cnt++;
+        }
+    }
     *rendered = cnt;
     return true;
 
@@ -6497,7 +6550,7 @@ fix_collisions(ASS_Renderer *render_priv, EventImages *imgs, int cnt)
  * \param i2 second image
  * \return 0 if identical, 1 if different positions, 2 if different content
  */
-static int ass_image_compare_desc(const PrevImageDesc *i1, const ASS_Image *i2)
+static inline int ass_image_compare_desc(const PrevImageDesc *i1, const ASS_Image *i2)
 {
     const ASS_ImagePriv *p2 = (const ASS_ImagePriv *) i2;
     if (i1->w != i2->w)
@@ -6518,35 +6571,6 @@ static int ass_image_compare_desc(const PrevImageDesc *i1, const ASS_Image *i2)
 }
 
 /**
- * \brief compare current and previous image list
- * \param priv library handle
- * \return 0 if identical, 1 if different positions, 2 if different content
- */
-static int ass_detect_change(ASS_Renderer *priv)
-{
-    ASS_Image *img2 = priv->images_root;
-    int diff = 0;
-    size_t idx = 0;
-    while (idx < priv->prev_images_count && diff < 2) {
-        if (img2) {
-            int d = ass_image_compare_desc(&priv->prev_images[idx], img2);
-            if (d > diff)
-                diff = d;
-            img2 = img2->next;
-        } else {
-            diff = 2;
-            break;
-        }
-        idx++;
-    }
-
-    if (img2)
-        diff = 2;
-
-    return diff;
-}
-
-/**
  * \brief free a single image.
  * \param img image as returned by ass_render_frame().
  *        Only img will be freed, not img->next.
@@ -6560,7 +6584,7 @@ static ASS_Image *ass_free_image(ASS_Image *img) {
     ASS_ImagePriv *priv = (ASS_ImagePriv *) img;
     ass_cache_dec_ref(priv->source);
     ass_aligned_free(priv->buffer);
-    free(priv);
+    release_image_priv(priv);
 
     return next;
 }
@@ -6692,8 +6716,14 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
     if (cnt > 0)
         fix_collisions(priv, last, priv->eimg + cnt - last);
 
-    // concat lists, removing fully transparent bitmaps
+    // concat lists, removing fully transparent bitmaps, and fuse change
+    // detection + prev_images snapshot into the same single pass while nodes
+    // are hot in L1 cache.
     unsigned alpha_skip = priv->experimental_edges ? 0xFE : 0xFF;
+    int diff = priv->prev_images_valid ? 0 : 2;
+    size_t prev_count = priv->prev_images_valid ? priv->prev_images_count : 0;
+    size_t img_idx = 0;
+    bool prev_ok = true;
     ASS_Image **tail = &priv->images_root;
     for (int i = 0; i < cnt; i++) {
         ASS_Image *cur = priv->eimg[i].imgs;
@@ -6702,6 +6732,51 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
                 cur = ass_free_image(cur);
                 continue;
             }
+
+            if (prev_ok) {
+                if (img_idx >= priv->prev_images_cap) {
+                    size_t new_cap = priv->prev_images_cap ? priv->prev_images_cap * 2 : 64;
+                    if (new_cap <= img_idx)
+                        new_cap = img_idx + 64;
+                    PrevImageDesc *buf = realloc(priv->prev_images,
+                                                 new_cap * sizeof(*buf));
+                    if (buf) {
+                        priv->prev_images = buf;
+                        priv->prev_images_cap = new_cap;
+                    } else {
+                        prev_ok = false;
+                        diff = 2;
+                    }
+                }
+                if (prev_ok) {
+                    PrevImageDesc *slot = &priv->prev_images[img_idx];
+                    int d = 2;
+                    if (img_idx < prev_count) {
+                        d = ass_image_compare_desc(slot, cur);
+                        if (d > diff)
+                            diff = d;
+                    } else {
+                        diff = 2;
+                    }
+                    if (d == 1) {
+                        slot->dst_x = cur->dst_x;
+                        slot->dst_y = cur->dst_y;
+                    } else if (d == 2) {
+                        const ASS_ImagePriv *ip = (const ASS_ImagePriv *) cur;
+                        *slot = (PrevImageDesc) {
+                            .w = cur->w,
+                            .h = cur->h,
+                            .stride = cur->stride,
+                            .dst_x = cur->dst_x,
+                            .dst_y = cur->dst_y,
+                            .color = cur->color,
+                            .bitmap = cur->bitmap,
+                            .bitmap_id = ip->bitmap_id,
+                        };
+                    }
+                }
+            }
+            img_idx++;
 
             *tail = cur;
             tail = &cur->next;
@@ -6712,10 +6787,17 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
     // If the last image was skipped in the above loop, *tail may not be NULL and needs to be set to NULL.
     *tail = NULL;
 
+    if (img_idx < prev_count)
+        diff = 2;
+    priv->prev_images_valid = prev_ok;
+    priv->prev_images_count = prev_ok ? img_idx : 0;
+    if (img_idx > priv->prev_images_window_max)
+        priv->prev_images_window_max = img_idx;
+
     ass_frame_ref(priv->images_root);
 
     if (detect_change)
-        *detect_change = ass_detect_change(priv);
+        *detect_change = diff;
 
     if (track->parser_priv->prune_delay >= 0)
         ass_prune_events(track, now - track->parser_priv->prune_delay);
