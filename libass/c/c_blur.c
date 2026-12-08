@@ -106,36 +106,66 @@ void ass_stripe_unpack16_neon(int16_t *restrict dst, const uint8_t *restrict src
     ASSUME(width > 0 && height > 0);
 
     size_t step = 8 * height;
-    size_t step2 = 16 * height;
-    size_t w16 = width & ~(size_t) 15;
-    bool tail8 = (width - w16) > 0;
-    bool tail16 = (width - w16) > 8;
-    for (size_t y = 0; y < height; y++) {
-        int16_t *ptr = dst;
-        for (size_t x = 0; x < w16; x += 16) {
-            uint8x16_t s = vld1q_u8(src + x);
+    size_t x = 0;
+    for (; x + 64 <= width; x += 64) {
+        const uint8_t *sp = src + x;
+        int16_t *d0 = dst + x * height;
+        int16_t *d1 = d0 + step;
+        int16_t *d2 = d1 + step;
+        int16_t *d3 = d2 + step;
+        int16_t *d4 = d3 + step;
+        int16_t *d5 = d4 + step;
+        int16_t *d6 = d5 + step;
+        int16_t *d7 = d6 + step;
+        for (size_t y = 0; y < height; y++) {
+            uint8x16_t s0 = vld1q_u8(sp);
+            uint8x16_t s1 = vld1q_u8(sp + 16);
+            uint8x16_t s2 = vld1q_u8(sp + 32);
+            uint8x16_t s3 = vld1q_u8(sp + 48);
+            sp += src_stride;
+            uint8x8x2_t z0 = vzip_u8(vget_low_u8(s0), vget_low_u8(s0));
+            uint8x8x2_t z1 = vzip_u8(vget_high_u8(s0), vget_high_u8(s0));
+            uint8x8x2_t z2 = vzip_u8(vget_low_u8(s1), vget_low_u8(s1));
+            uint8x8x2_t z3 = vzip_u8(vget_high_u8(s1), vget_high_u8(s1));
+            uint8x8x2_t z4 = vzip_u8(vget_low_u8(s2), vget_low_u8(s2));
+            uint8x8x2_t z5 = vzip_u8(vget_high_u8(s2), vget_high_u8(s2));
+            uint8x8x2_t z6 = vzip_u8(vget_low_u8(s3), vget_low_u8(s3));
+            uint8x8x2_t z7 = vzip_u8(vget_high_u8(s3), vget_high_u8(s3));
+            vst1q_s16(d0, vreinterpretq_s16_u16(vrshrq_n_u16(vreinterpretq_u16_u8(vcombine_u8(z0.val[0], z0.val[1])), 2)));
+            vst1q_s16(d1, vreinterpretq_s16_u16(vrshrq_n_u16(vreinterpretq_u16_u8(vcombine_u8(z1.val[0], z1.val[1])), 2)));
+            vst1q_s16(d2, vreinterpretq_s16_u16(vrshrq_n_u16(vreinterpretq_u16_u8(vcombine_u8(z2.val[0], z2.val[1])), 2)));
+            vst1q_s16(d3, vreinterpretq_s16_u16(vrshrq_n_u16(vreinterpretq_u16_u8(vcombine_u8(z3.val[0], z3.val[1])), 2)));
+            vst1q_s16(d4, vreinterpretq_s16_u16(vrshrq_n_u16(vreinterpretq_u16_u8(vcombine_u8(z4.val[0], z4.val[1])), 2)));
+            vst1q_s16(d5, vreinterpretq_s16_u16(vrshrq_n_u16(vreinterpretq_u16_u8(vcombine_u8(z5.val[0], z5.val[1])), 2)));
+            vst1q_s16(d6, vreinterpretq_s16_u16(vrshrq_n_u16(vreinterpretq_u16_u8(vcombine_u8(z6.val[0], z6.val[1])), 2)));
+            vst1q_s16(d7, vreinterpretq_s16_u16(vrshrq_n_u16(vreinterpretq_u16_u8(vcombine_u8(z7.val[0], z7.val[1])), 2)));
+            d0 += 8; d1 += 8; d2 += 8; d3 += 8; d4 += 8; d5 += 8; d6 += 8; d7 += 8;
+        }
+    }
+    for (; x + 8 < width; x += 16) {
+        const uint8_t *sp = src + x;
+        int16_t *d0 = dst + x * height;
+        int16_t *d1 = d0 + step;
+        for (size_t y = 0; y < height; y++) {
+            uint8x16_t s = vld1q_u8(sp);
+            sp += src_stride;
             uint8x8x2_t z0 = vzip_u8(vget_low_u8(s), vget_low_u8(s));
             uint8x8x2_t z1 = vzip_u8(vget_high_u8(s), vget_high_u8(s));
-            uint16x8_t u0 = vreinterpretq_u16_u8(vcombine_u8(z0.val[0], z0.val[1]));
-            uint16x8_t u1 = vreinterpretq_u16_u8(vcombine_u8(z1.val[0], z1.val[1]));
-            vst1q_s16(ptr, vreinterpretq_s16_u16(vrshrq_n_u16(u0, 2)));
-            vst1q_s16(ptr + step, vreinterpretq_s16_u16(vrshrq_n_u16(u1, 2)));
-            ptr += step2;
+            vst1q_s16(d0, vreinterpretq_s16_u16(vrshrq_n_u16(vreinterpretq_u16_u8(vcombine_u8(z0.val[0], z0.val[1])), 2)));
+            vst1q_s16(d1, vreinterpretq_s16_u16(vrshrq_n_u16(vreinterpretq_u16_u8(vcombine_u8(z1.val[0], z1.val[1])), 2)));
+            d0 += 8; d1 += 8;
         }
-        if (tail8) {
-            uint8x8_t s0 = vld1_u8(src + w16);
+    }
+    if (x < width) {
+        const uint8_t *sp = src + x;
+        int16_t *d0 = dst + x * height;
+        for (size_t y = 0; y < height; y++) {
+            uint8x8_t s0 = vld1_u8(sp);
+            sp += src_stride;
             uint8x8x2_t z0 = vzip_u8(s0, s0);
-            uint16x8_t u0 = vreinterpretq_u16_u8(vcombine_u8(z0.val[0], z0.val[1]));
-            vst1q_s16(ptr, vreinterpretq_s16_u16(vrshrq_n_u16(u0, 2)));
-            if (tail16) {
-                uint8x8_t s1 = vld1_u8(src + w16 + 8);
-                uint8x8x2_t z1 = vzip_u8(s1, s1);
-                uint16x8_t u1 = vreinterpretq_u16_u8(vcombine_u8(z1.val[0], z1.val[1]));
-                vst1q_s16(ptr + step, vreinterpretq_s16_u16(vrshrq_n_u16(u1, 2)));
-            }
+            vst1q_s16(d0, vreinterpretq_s16_u16(vrshrq_n_u16(vreinterpretq_u16_u8(vcombine_u8(z0.val[0], z0.val[1])), 2)));
+            d0 += 8;
         }
-        dst += 8;
-        src += src_stride;
     }
 }
 
@@ -186,15 +216,16 @@ void ass_stripe_pack16_neon(uint8_t *restrict dst, ptrdiff_t dst_stride,
     }
     if (x < width) {
         uint8_t *ptr = dst;
+        uint8x8_t vzero8 = vdup_n_u8(0);
         size_t y = 0;
         for (; y + 1 < height; y += 2) {
             int16x8_t s0 = vld1q_s16(src);
             int16x8_t t0 = vaddq_s16(vsubq_s16(s0, vshrq_n_s16(s0, 8)), vd0);
-            vst1_u8(ptr, vshrn_n_u16(vreinterpretq_u16_s16(t0), 6));
+            vst1q_u8(ptr, vcombine_u8(vshrn_n_u16(vreinterpretq_u16_s16(t0), 6), vzero8));
 
             int16x8_t s1 = vld1q_s16(src + 8);
             int16x8_t t1 = vaddq_s16(vsubq_s16(s1, vshrq_n_s16(s1, 8)), vd1);
-            vst1_u8(ptr + dst_stride, vshrn_n_u16(vreinterpretq_u16_s16(t1), 6));
+            vst1q_u8(ptr + dst_stride, vcombine_u8(vshrn_n_u16(vreinterpretq_u16_s16(t1), 6), vzero8));
 
             ptr += 2 * dst_stride;
             src += 16;
@@ -202,13 +233,14 @@ void ass_stripe_pack16_neon(uint8_t *restrict dst, ptrdiff_t dst_stride,
         if (y < height) {
             int16x8_t s0 = vld1q_s16(src);
             int16x8_t t0 = vaddq_s16(vsubq_s16(s0, vshrq_n_s16(s0, 8)), vd0);
-            vst1_u8(ptr, vshrn_n_u16(vreinterpretq_u16_s16(t0), 6));
+            vst1q_u8(ptr, vcombine_u8(vshrn_n_u16(vreinterpretq_u16_s16(t0), 6), vzero8));
             src += 8;
         }
-        dst += 8;
+        dst += 16;
     }
-    size_t left = dst_stride - ((width + 7) & ~(size_t) 7);
-    if (left) {
+    size_t written = (width + 15) & ~(size_t) 15;
+    if ((size_t) dst_stride > written) {
+        size_t left = (size_t) dst_stride - written;
         for (size_t y = 0; y < height; y++) {
             memset(dst, 0, left);
             dst += dst_stride;
@@ -240,17 +272,17 @@ void ass_shrink_horz16_neon(int16_t *restrict dst, const int16_t *restrict src,
                 uint16x8_t v1 = vreinterpretq_u16_s16(vld1q_s16(p1));
                 uint16x8_t v2 = vreinterpretq_u16_s16(vld1q_s16(p2));
 
-                uint16x8x2_t uz01 = vuzpq_u16(v0, v1);
-                uint16x4x2_t uz2  = vuzp_u16(vget_low_u16(v2), vget_high_u16(v2));
-                uint16x8_t e2 = vcombine_u16(uz2.val[0], uz2.val[0]);
-                uint16x8_t o2 = vcombine_u16(uz2.val[1], uz2.val[1]);
+                uint16x8x2_t uz12 = vuzpq_u16(v1, v2);
+                uint16x4x2_t uz0  = vuzp_u16(vget_low_u16(v0), vget_high_u16(v0));
+                uint16x8_t e0 = vcombine_u16(uz0.val[0], uz0.val[0]);
+                uint16x8_t o0 = vcombine_u16(uz0.val[1], uz0.val[1]);
 
-                uint16x8_t p1p = vextq_u16(uz01.val[0], e2, 2);
-                uint16x8_t z0p = vextq_u16(uz01.val[0], e2, 3);
-                uint16x8_t n1p = vextq_u16(uz01.val[0], e2, 4);
-                uint16x8_t p1n = vextq_u16(uz01.val[1], o2, 2);
-                uint16x8_t z0n = vextq_u16(uz01.val[1], o2, 3);
-                uint16x8_t n1n = vextq_u16(uz01.val[1], o2, 4);
+                uint16x8_t p1p = vextq_u16(e0, uz12.val[0], 6);
+                uint16x8_t z0p = vextq_u16(e0, uz12.val[0], 7);
+                uint16x8_t n1p = uz12.val[0];
+                uint16x8_t p1n = vextq_u16(o0, uz12.val[1], 6);
+                uint16x8_t z0n = vextq_u16(o0, uz12.val[1], 7);
+                uint16x8_t n1n = uz12.val[1];
 
                 vst1q_s16(dst, vreinterpretq_s16_u16(neon_shrink_vec(p1p, p1n, z0p, z0n, n1p, n1n)));
                 dst += 8; p0 += 8; p1 += 8; p2 += 8;
@@ -262,17 +294,17 @@ void ass_shrink_horz16_neon(int16_t *restrict dst, const int16_t *restrict src,
                 uint16x8_t v1 = vreinterpretq_u16_s16(vld1q_s16(get_line(src, offs, size)));
                 uint16x8_t v2 = vreinterpretq_u16_s16(vld1q_s16(get_line(src, offs + step, size)));
 
-                uint16x8x2_t uz01 = vuzpq_u16(v0, v1);
-                uint16x4x2_t uz2  = vuzp_u16(vget_low_u16(v2), vget_high_u16(v2));
-                uint16x8_t e2 = vcombine_u16(uz2.val[0], uz2.val[0]);
-                uint16x8_t o2 = vcombine_u16(uz2.val[1], uz2.val[1]);
+                uint16x8x2_t uz12 = vuzpq_u16(v1, v2);
+                uint16x4x2_t uz0  = vuzp_u16(vget_low_u16(v0), vget_high_u16(v0));
+                uint16x8_t e0 = vcombine_u16(uz0.val[0], uz0.val[0]);
+                uint16x8_t o0 = vcombine_u16(uz0.val[1], uz0.val[1]);
 
-                uint16x8_t p1p = vextq_u16(uz01.val[0], e2, 2);
-                uint16x8_t z0p = vextq_u16(uz01.val[0], e2, 3);
-                uint16x8_t n1p = vextq_u16(uz01.val[0], e2, 4);
-                uint16x8_t p1n = vextq_u16(uz01.val[1], o2, 2);
-                uint16x8_t z0n = vextq_u16(uz01.val[1], o2, 3);
-                uint16x8_t n1n = vextq_u16(uz01.val[1], o2, 4);
+                uint16x8_t p1p = vextq_u16(e0, uz12.val[0], 6);
+                uint16x8_t z0p = vextq_u16(e0, uz12.val[0], 7);
+                uint16x8_t n1p = uz12.val[0];
+                uint16x8_t p1n = vextq_u16(o0, uz12.val[1], 6);
+                uint16x8_t z0n = vextq_u16(o0, uz12.val[1], 7);
+                uint16x8_t n1n = uz12.val[1];
 
                 vst1q_s16(dst, vreinterpretq_s16_u16(neon_shrink_vec(p1p, p1n, z0p, z0n, n1p, n1n)));
                 dst  += 8;
@@ -491,7 +523,7 @@ static inline bool blur_horz_probe_uniform(const int16_t *src, size_t src_width,
                 uniform++;
         }
     }
-    return uniform >= 4;
+    return uniform >= (need_prev2 ? 8 : 10);
 }
 
 #define NEON_BLUR_HORZ_STEP(N, NEED_PREV2, CHECK_UNIFORM, TAPS_EXPR) \
@@ -744,12 +776,141 @@ void ass_blur ## N ## _vert16_neon(int16_t *restrict dst, const int16_t *restric
     } \
 }
 
-NEON_BLUR_VERT_BODY(4, 0,
-    NEON_BLUR_TAP_LANE(acc_lo, acc_hi, vc, vld1q_s16(cp - 32), vld1q_s16(cp + 32), p0, 3);
-    NEON_BLUR_TAP_LANE(acc_lo, acc_hi, vc, vld1q_s16(cp - 24), vld1q_s16(cp + 24), p0, 2);
-    NEON_BLUR_TAP_LANE(acc_lo, acc_hi, vc, vld1q_s16(cp - 16), vld1q_s16(cp + 16), p0, 1);
-    NEON_BLUR_TAP_LANE(acc_lo, acc_hi, vc, vld1q_s16(cp -  8), vld1q_s16(cp +  8), p0, 0);
-)
+void ass_blur4_vert16_neon(int16_t *restrict dst, const int16_t *restrict src,
+                           size_t src_width, size_t src_height,
+                           const int16_t *restrict param)
+{
+    ASSUME(!((uintptr_t) dst % 16));
+    ASSUME(!((uintptr_t) src % 16));
+    ASSUME(src_width > 0 && src_height > 0);
+    uint16_t uc0 = 0;
+    if (__builtin_expect(!neon_blur_sym_c0(param, 4, &uc0), 0)) {
+        ass_blur4_vert16_c(dst, src, src_width, src_height, param);
+        return;
+    }
+    size_t dst_height = src_height + 8;
+    size_t step = 8 * src_height;
+    uint16x4_t p0 = vreinterpret_u16_s16(vld1_s16(param));
+    uint32x4_t vhalf = vdupq_n_u32(0x8000);
+    size_t y_mid_start = 8;
+    size_t y_mid_end = src_height > y_mid_start ? src_height : y_mid_start;
+    for (size_t x = 0; x < src_width; x += 8) {
+        uint64_t prev[2] = {0, 0};
+        int same_run = 8;
+        size_t y = 0;
+        size_t top_end = dst_height < y_mid_start ? dst_height : y_mid_start;
+        for (; y < top_end; y++) {
+            uint64_t cur[2] = {0, 0};
+            if (y < src_height)
+                memcpy(cur, src + y * 8, sizeof(cur));
+            if (((cur[0] ^ prev[0]) | (cur[1] ^ prev[1])) == 0) {
+                same_run++;
+                if (same_run >= 9) {
+                    memcpy(dst, prev, sizeof(prev));
+                    dst += 8;
+                    continue;
+                }
+            } else {
+                prev[0] = cur[0];
+                prev[1] = cur[1];
+                same_run = 1;
+            }
+            size_t offs = y * 8;
+            uint16x8_t uvc = vreinterpretq_u16_s16(vld1q_s16(get_line(src, offs - 32, step)));
+            uint32x4_t acc_lo = vmlal_n_u16(vhalf, vget_low_u16(uvc), uc0);
+            uint32x4_t acc_hi = vmlal_n_u16(vhalf, vget_high_u16(uvc), uc0);
+            for (int i = 4; i > 0; i--) {
+                uint16x8_t v1 = vreinterpretq_u16_s16(vld1q_s16(get_line(src, offs - (size_t) (4 + i) * 8, step)));
+                uint16x8_t v2 = vreinterpretq_u16_s16(vld1q_s16(get_line(src, offs - (size_t) (4 - i) * 8, step)));
+                uint16x8_t s = vaddq_u16(v1, v2);
+                uint16_t pi = (uint16_t) param[i - 1];
+                acc_lo = vmlal_n_u16(acc_lo, vget_low_u16(s), pi);
+                acc_hi = vmlal_n_u16(acc_hi, vget_high_u16(s), pi);
+            }
+            uint16x8_t out_ = vcombine_u16(vshrn_n_u32(acc_lo, 16), vshrn_n_u32(acc_hi, 16));
+            vst1q_s16(dst, vreinterpretq_s16_u16(out_));
+            dst += 8;
+        }
+        if (y < y_mid_end) {
+            const int16_t *sp = src + (y - 8) * 8;
+            uint16x8_t w0 = vreinterpretq_u16_s16(vld1q_s16(sp));
+            uint16x8_t w1 = vreinterpretq_u16_s16(vld1q_s16(sp + 8));
+            uint16x8_t w2 = vreinterpretq_u16_s16(vld1q_s16(sp + 16));
+            uint16x8_t w3 = vreinterpretq_u16_s16(vld1q_s16(sp + 24));
+            uint16x8_t w4 = vreinterpretq_u16_s16(vld1q_s16(sp + 32));
+            uint16x8_t w5 = vreinterpretq_u16_s16(vld1q_s16(sp + 40));
+            uint16x8_t w6 = vreinterpretq_u16_s16(vld1q_s16(sp + 48));
+            uint16x8_t w7 = vreinterpretq_u16_s16(vld1q_s16(sp + 56));
+            sp += 64;
+            for (; y < y_mid_end; y++, sp += 8) {
+                uint64_t cur[2];
+                memcpy(cur, sp, sizeof(cur));
+                if (((cur[0] ^ prev[0]) | (cur[1] ^ prev[1])) == 0) {
+                    same_run++;
+                    if (same_run >= 9) {
+                        memcpy(dst, prev, sizeof(prev));
+                        dst += 8;
+                        continue;
+                    }
+                } else {
+                    prev[0] = cur[0];
+                    prev[1] = cur[1];
+                    same_run = 1;
+                }
+                uint16x8_t w8 = vreinterpretq_u16_s16(vld1q_s16(sp));
+                uint32x4_t acc_lo = vmlal_n_u16(vhalf, vget_low_u16(w4), uc0);
+                uint32x4_t acc_hi = vmlal_n_u16(vhalf, vget_high_u16(w4), uc0);
+                uint16x8_t s0 = vaddq_u16(w3, w5);
+                uint16x8_t s1 = vaddq_u16(w2, w6);
+                uint16x8_t s2 = vaddq_u16(w1, w7);
+                uint16x8_t s3 = vaddq_u16(w0, w8);
+                acc_lo = vmlal_lane_u16(acc_lo, vget_low_u16(s0), p0, 0);
+                acc_hi = vmlal_lane_u16(acc_hi, vget_high_u16(s0), p0, 0);
+                acc_lo = vmlal_lane_u16(acc_lo, vget_low_u16(s1), p0, 1);
+                acc_hi = vmlal_lane_u16(acc_hi, vget_high_u16(s1), p0, 1);
+                acc_lo = vmlal_lane_u16(acc_lo, vget_low_u16(s2), p0, 2);
+                acc_hi = vmlal_lane_u16(acc_hi, vget_high_u16(s2), p0, 2);
+                acc_lo = vmlal_lane_u16(acc_lo, vget_low_u16(s3), p0, 3);
+                acc_hi = vmlal_lane_u16(acc_hi, vget_high_u16(s3), p0, 3);
+                uint16x8_t out_ = vcombine_u16(vshrn_n_u32(acc_lo, 16), vshrn_n_u32(acc_hi, 16));
+                vst1q_s16(dst, vreinterpretq_s16_u16(out_));
+                dst += 8;
+                w0 = w1; w1 = w2; w2 = w3; w3 = w4;
+                w4 = w5; w5 = w6; w6 = w7; w7 = w8;
+            }
+        }
+        for (; y < dst_height; y++) {
+            if ((prev[0] | prev[1]) == 0) {
+                same_run++;
+                if (same_run >= 9) {
+                    memset(dst, 0, 16);
+                    dst += 8;
+                    continue;
+                }
+            } else {
+                prev[0] = 0;
+                prev[1] = 0;
+                same_run = 1;
+            }
+            size_t offs = y * 8;
+            uint16x8_t uvc = vreinterpretq_u16_s16(vld1q_s16(get_line(src, offs - 32, step)));
+            uint32x4_t acc_lo = vmlal_n_u16(vhalf, vget_low_u16(uvc), uc0);
+            uint32x4_t acc_hi = vmlal_n_u16(vhalf, vget_high_u16(uvc), uc0);
+            for (int i = 4; i > 0; i--) {
+                uint16x8_t v1 = vreinterpretq_u16_s16(vld1q_s16(get_line(src, offs - (size_t) (4 + i) * 8, step)));
+                uint16x8_t v2 = vreinterpretq_u16_s16(vld1q_s16(get_line(src, offs - (size_t) (4 - i) * 8, step)));
+                uint16x8_t s = vaddq_u16(v1, v2);
+                uint16_t pi = (uint16_t) param[i - 1];
+                acc_lo = vmlal_n_u16(acc_lo, vget_low_u16(s), pi);
+                acc_hi = vmlal_n_u16(acc_hi, vget_high_u16(s), pi);
+            }
+            uint16x8_t out_ = vcombine_u16(vshrn_n_u32(acc_lo, 16), vshrn_n_u32(acc_hi, 16));
+            vst1q_s16(dst, vreinterpretq_s16_u16(out_));
+            dst += 8;
+        }
+        src += step;
+    }
+}
 NEON_BLUR_VERT_BODY(5, 1,
     NEON_BLUR_TAP_LANE(acc_lo, acc_hi, vc, vld1q_s16(cp - 40), vld1q_s16(cp + 40), p1, 0);
     NEON_BLUR_TAP_LANE(acc_lo, acc_hi, vc, vld1q_s16(cp - 32), vld1q_s16(cp + 32), p0, 3);

@@ -59,24 +59,19 @@ static inline void neon_update_border16(int16_t *res,
     int32_t offs1 = size - (((base + dc) * w) >> 16);
     int32_t offs2 = size - (((base - dc) * w) >> 16);
 
-    int16x4_t vw = vdup_n_s16((int16_t) w);
+    int16x8_t vw = vdupq_n_s16((int16_t) (w >> 1));
     int16x8_t voffs1 = vdupq_n_s16((int16_t) offs1);
     int16x8_t voffs2 = vdupq_n_s16((int16_t) offs2);
     int16x8_t vzero = vdupq_n_s16(0);
     int16x8_t vsize = vdupq_n_s16((int16_t) (size << 1));
 
-    int32x4_t p0_lo = vmull_s16(vget_low_s16(vc0), vw);
-    int32x4_t p0_hi = vmull_s16(vget_high_s16(vc0), vw);
-    int16x8_t cw0 = vcombine_s16(vshrn_n_s32(p0_lo, 16), vshrn_n_s32(p0_hi, 16));
+    int16x8_t cw0 = vqdmulhq_s16(vc0, vw);
+    int16x8_t cw1 = vqdmulhq_s16(vc1, vw);
     int16x8_t c1_0 = vminq_s16(vmaxq_s16(vaddq_s16(cw0, voffs1), vzero), vsize);
     int16x8_t c2_0 = vminq_s16(vmaxq_s16(vaddq_s16(cw0, voffs2), vzero), vsize);
-    vst1q_s16(res, vaddq_s16(vld1q_s16(res), vaddq_s16(c1_0, c2_0)));
-
-    int32x4_t p1_lo = vmull_s16(vget_low_s16(vc1), vw);
-    int32x4_t p1_hi = vmull_s16(vget_high_s16(vc1), vw);
-    int16x8_t cw1 = vcombine_s16(vshrn_n_s32(p1_lo, 16), vshrn_n_s32(p1_hi, 16));
     int16x8_t c1_1 = vminq_s16(vmaxq_s16(vaddq_s16(cw1, voffs1), vzero), vsize);
     int16x8_t c2_1 = vminq_s16(vmaxq_s16(vaddq_s16(cw1, voffs2), vzero), vsize);
+    vst1q_s16(res, vaddq_s16(vld1q_s16(res), vaddq_s16(c1_0, c2_0)));
     vst1q_s16(res + 8, vaddq_s16(vld1q_s16(res + 8), vaddq_s16(c1_1, c2_1)));
 }
 
@@ -97,16 +92,14 @@ static inline void neon_update_border32(int16_t *res,
     int32_t offs1 = size - (((base + dc) * w) >> 16);
     int32_t offs2 = size - (((base - dc) * w) >> 16);
 
-    int16x4_t vw = vdup_n_s16((int16_t) w);
+    int16x8_t vw = vdupq_n_s16((int16_t) (w >> 1));
     int16x8_t voffs1 = vdupq_n_s16((int16_t) offs1);
     int16x8_t voffs2 = vdupq_n_s16((int16_t) offs2);
     int16x8_t vzero = vdupq_n_s16(0);
     int16x8_t vsize = vdupq_n_s16((int16_t) (size << 1));
 
     for (int v = 0; v < 4; v++) {
-        int32x4_t p_lo = vmull_s16(vget_low_s16(vc), vw);
-        int32x4_t p_hi = vmull_s16(vget_high_s16(vc), vw);
-        int16x8_t cw = vcombine_s16(vshrn_n_s32(p_lo, 16), vshrn_n_s32(p_hi, 16));
+        int16x8_t cw = vqdmulhq_s16(vc, vw);
         int16x8_t c1 = vminq_s16(vmaxq_s16(vaddq_s16(cw, voffs1), vzero), vsize);
         int16x8_t c2 = vminq_s16(vmaxq_s16(vaddq_s16(cw, voffs2), vzero), vsize);
         vst1q_s16(res + v * 8, vaddq_s16(vld1q_s16(res + v * 8), vaddq_s16(c1, c2)));
@@ -187,9 +180,15 @@ void ass_fill_generic_tile16_neon(uint8_t *restrict buf, ptrdiff_t stride,
     ASSUME(!((uintptr_t) buf % ALIGNMENT) && !(stride % ALIGNMENT));
     int16x8_t vzero = vdupq_n_s16(0);
     int16x8_t vfull = vdupq_n_s16(1024);
+    int16x8_t res_zero = vzero;
     int16_t res[16 * 16] __attribute__((aligned(16)));
     int16_t delta[18] __attribute__((aligned(16))) = {0};
-    memset(res, 0, sizeof(res));
+    for (int i = 0; i < 256; i += 32) {
+        vst1q_s16(res + i,      res_zero);
+        vst1q_s16(res + i + 8,  res_zero);
+        vst1q_s16(res + i + 16, res_zero);
+        vst1q_s16(res + i + 24, res_zero);
+    }
 
     static const int16_t ramp[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
     int16x8_t vramp = vld1q_s16(ramp);
@@ -300,9 +299,15 @@ void ass_fill_generic_tile32_neon(uint8_t *restrict buf, ptrdiff_t stride,
     ASSUME(!((uintptr_t) buf % ALIGNMENT) && !(stride % ALIGNMENT));
     int16x8_t vzero = vdupq_n_s16(0);
     int16x8_t vfull = vdupq_n_s16(512);
+    int16x8_t res_zero = vzero;
     int16_t res[32 * 32] __attribute__((aligned(16)));
     int16_t delta[34] __attribute__((aligned(16))) = {0};
-    memset(res, 0, sizeof(res));
+    for (int i = 0; i < 1024; i += 32) {
+        vst1q_s16(res + i,      res_zero);
+        vst1q_s16(res + i + 8,  res_zero);
+        vst1q_s16(res + i + 16, res_zero);
+        vst1q_s16(res + i + 24, res_zero);
+    }
 
     static const int16_t ramp[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
     int16x8_t vramp = vld1q_s16(ramp);
@@ -365,20 +370,37 @@ void ass_fill_generic_tile32_neon(uint8_t *restrict buf, ptrdiff_t stride,
             int32_t base = 256 - (b >> 1) - dc;
             int16x8_t vbase = vdupq_n_s16((int16_t) base);
             int16x8_t vdc2 = vdupq_n_s16((int16_t) (2 * dc));
-            int16x8_t vbadj = vdupq_n_s16((int16_t) (b - 24 * a));
-            int16x8_t cur = vaddq_s16(vc, vbase);
+            int16x8_t cur0 = vaddq_s16(vc, vbase);
+            int16x8_t cur1 = vsubq_s16(cur0, vstep);
+            int16x8_t cur2 = vsubq_s16(cur1, vstep);
+            int16x8_t cur3 = vsubq_s16(cur2, vstep);
             for (int32_t y = up; y < dn; y++) {
-                for (int v = 0; v < 4; v++) {
-                    int16x8_t t = vaddq_s16(cur, vdc2);
-                    int16x8_t c1 = vminq_s16(vmaxq_s16(cur, vzero), vfull);
-                    int16x8_t c2 = vminq_s16(vmaxq_s16(t, vzero), vfull);
-                    vst1q_s16(row + v * 8, vsraq_n_s16(vld1q_s16(row + v * 8), vaddq_s16(c1, c2), 2));
-                    cur = vsubq_s16(cur, v == 3 ? vbadj : vstep);
-                }
+                int16x8_t t0 = vaddq_s16(cur0, vdc2);
+                int16x8_t t1 = vaddq_s16(cur1, vdc2);
+                int16x8_t c1_0 = vminq_s16(vmaxq_s16(cur0, vzero), vfull);
+                int16x8_t c2_0 = vminq_s16(vmaxq_s16(t0, vzero), vfull);
+                int16x8_t c1_1 = vminq_s16(vmaxq_s16(cur1, vzero), vfull);
+                int16x8_t c2_1 = vminq_s16(vmaxq_s16(t1, vzero), vfull);
+                vst1q_s16(row,      vsraq_n_s16(vld1q_s16(row),      vaddq_s16(c1_0, c2_0), 2));
+                vst1q_s16(row + 8,  vsraq_n_s16(vld1q_s16(row + 8),  vaddq_s16(c1_1, c2_1), 2));
+
+                int16x8_t t2 = vaddq_s16(cur2, vdc2);
+                int16x8_t t3 = vaddq_s16(cur3, vdc2);
+                int16x8_t c1_2 = vminq_s16(vmaxq_s16(cur2, vzero), vfull);
+                int16x8_t c2_2 = vminq_s16(vmaxq_s16(t2, vzero), vfull);
+                int16x8_t c1_3 = vminq_s16(vmaxq_s16(cur3, vzero), vfull);
+                int16x8_t c2_3 = vminq_s16(vmaxq_s16(t3, vzero), vfull);
+                vst1q_s16(row + 16, vsraq_n_s16(vld1q_s16(row + 16), vaddq_s16(c1_2, c2_2), 2));
+                vst1q_s16(row + 24, vsraq_n_s16(vld1q_s16(row + 24), vaddq_s16(c1_3, c2_3), 2));
+
+                cur0 = vsubq_s16(cur0, vb);
+                cur1 = vsubq_s16(cur1, vb);
+                cur2 = vsubq_s16(cur2, vb);
+                cur3 = vsubq_s16(cur3, vb);
                 row += 32;
             }
             if (dn_pos) {
-                vc = vsubq_s16(cur, vbase);
+                vc = vsubq_s16(cur0, vbase);
                 neon_update_border32(row, abs_a, b, abs_b, vc, vstep, 0, dn_pos);
             }
         } else if (dn_pos) {

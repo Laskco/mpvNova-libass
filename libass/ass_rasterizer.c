@@ -195,7 +195,11 @@ static inline void normalize_line(struct segment *line)
     int32_t abs_a = a < 0 ? -a : a;
     int32_t abs_b = b < 0 ? -b : b;
     uint32_t max_ab = (uint32_t) (abs_a > abs_b ? abs_a : abs_b);
+#if defined(__GNUC__) || defined(__clang__)
+    int shift = __builtin_clz(max_ab) - 1;
+#else
     int shift = 30 - ilog2(max_ab);
+#endif
     max_ab <<= shift + 1;
     line->a = (int32_t) ((uint32_t) a << shift);
     line->b = (int32_t) ((uint32_t) b << shift);

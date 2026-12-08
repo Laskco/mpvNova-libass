@@ -281,18 +281,39 @@ void ass_outline_add_rect(ASS_Outline *outline,
  * Outline should be allocated and will be enlarged if needed.
  * Also adds outline segment if segment parameter is nonzero.
  */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static bool outline_grow_points(ASS_Outline *outline)
+{
+    size_t new_size = 2 * outline->max_points;
+    if (!ASS_REALLOC_ARRAY(outline->points, new_size))
+        return false;
+    outline->max_points = new_size;
+    return true;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static bool outline_grow_segments(ASS_Outline *outline)
+{
+    size_t new_size = 2 * outline->max_segments;
+    if (!ASS_REALLOC_ARRAY(outline->segments, new_size))
+        return false;
+    outline->max_segments = new_size;
+    return true;
+}
+
 bool ass_outline_add_point(ASS_Outline *outline, ASS_Vector pt, char segment)
 {
     assert(outline->max_points);
     if (!vec_in_range(pt, OUTLINE_MAX))
         return false;
 
-    if (outline->n_points >= outline->max_points) {
-        size_t new_size = 2 * outline->max_points;
-        if (!ASS_REALLOC_ARRAY(outline->points, new_size))
-            return false;
-        outline->max_points = new_size;
-    }
+    if (__builtin_expect(outline->n_points >= outline->max_points, 0) &&
+        !outline_grow_points(outline))
+        return false;
     outline->points[outline->n_points] = pt;
     outline->n_points++;
 
@@ -306,12 +327,9 @@ bool ass_outline_add_point(ASS_Outline *outline, ASS_Vector pt, char segment)
 bool ass_outline_add_segment(ASS_Outline *outline, char segment)
 {
     assert(outline->max_segments);
-    if (outline->n_segments >= outline->max_segments) {
-        size_t new_size = 2 * outline->max_segments;
-        if (!ASS_REALLOC_ARRAY(outline->segments, new_size))
-            return false;
-        outline->max_segments = new_size;
-    }
+    if (__builtin_expect(outline->n_segments >= outline->max_segments, 0) &&
+        !outline_grow_segments(outline))
+        return false;
     outline->segments[outline->n_segments] = segment;
     outline->n_segments++;
     return true;
@@ -415,6 +433,19 @@ static inline int32_t armv7_lrint(double x)
     __asm__("vmov %0, %1" : "=r"(r) : "t"(s));
     return r;
 }
+
+static inline void armv7_lrint_pair_store(double x, double y, ASS_Vector *dst)
+{
+    float sx, sy;
+    __asm__(
+        "vcvtr.s32.f64 %0, %P2\n\t"
+        "vcvtr.s32.f64 %1, %P3\n\t"
+        "vstr %0, [%4]\n\t"
+        "vstr %1, [%4, #4]\n\t"
+        : "=&t"(sx), "=&t"(sy)
+        : "w"(x), "w"(y), "r"(dst)
+        : "memory");
+}
 #endif
 
 static bool outline_transform_2d(ASS_Outline *outline, const ASS_Outline *source,
@@ -442,47 +473,34 @@ static bool outline_transform_2d(ASS_Outline *outline, const ASS_Outline *source
     float64x2_t vlim = vdupq_n_f64((double) OUTLINE_MAX);
     uint64x2_t vok = vdupq_n_u64(~UINT64_C(0));
     if (m[0][1] == 0.0 && m[1][0] == 0.0) {
-        float64x2_t vm00 = vdupq_n_f64(m[0][0]);
-        float64x2_t vm02 = vdupq_n_f64(m[0][2]);
-        float64x2_t vm11 = vdupq_n_f64(m[1][1]);
-        float64x2_t vm12 = vdupq_n_f64(m[1][2]);
+        const double sc[2] = { m[0][0], m[1][1] };
+        const double of[2] = { m[0][2], m[1][2] };
+        float64x2_t vsc = vld1q_f64(sc);
+        float64x2_t vof = vld1q_f64(of);
         for (; i + 4 <= n; i += 4) {
-            int32x4x2_t p = vld2q_s32((const int32_t *) (pt + i));
-            float64x2_t fx0 = vcvtq_f64_s64(vmovl_s32(vget_low_s32(p.val[0])));
-            float64x2_t fy0 = vcvtq_f64_s64(vmovl_s32(vget_low_s32(p.val[1])));
-            float64x2_t fx1 = vcvtq_f64_s64(vmovl_high_s32(p.val[0]));
-            float64x2_t fy1 = vcvtq_f64_s64(vmovl_high_s32(p.val[1]));
+            int32x4_t p0 = vld1q_s32((const int32_t *) (pt + i));
+            int32x4_t p1 = vld1q_s32((const int32_t *) (pt + i + 2));
+            float64x2_t v0 = vaddq_f64(vmulq_f64(vsc, vcvtq_f64_s64(vmovl_s32(vget_low_s32(p0)))), vof);
+            float64x2_t v1 = vaddq_f64(vmulq_f64(vsc, vcvtq_f64_s64(vmovl_high_s32(p0))), vof);
+            float64x2_t v2 = vaddq_f64(vmulq_f64(vsc, vcvtq_f64_s64(vmovl_s32(vget_low_s32(p1)))), vof);
+            float64x2_t v3 = vaddq_f64(vmulq_f64(vsc, vcvtq_f64_s64(vmovl_high_s32(p1))), vof);
 
-            float64x2_t vx0 = vaddq_f64(vmulq_f64(vm00, fx0), vm02);
-            float64x2_t vy0 = vaddq_f64(vmulq_f64(vm11, fy0), vm12);
-            float64x2_t vx1 = vaddq_f64(vmulq_f64(vm00, fx1), vm02);
-            float64x2_t vy1 = vaddq_f64(vmulq_f64(vm11, fy1), vm12);
-
-            uint64x2_t ok0 = vandq_u64(vcltq_f64(vabsq_f64(vx0), vlim),
-                                       vcltq_f64(vabsq_f64(vy0), vlim));
-            uint64x2_t ok1 = vandq_u64(vcltq_f64(vabsq_f64(vx1), vlim),
-                                       vcltq_f64(vabsq_f64(vy1), vlim));
+            uint64x2_t ok0 = vandq_u64(vcagtq_f64(vlim, v0), vcagtq_f64(vlim, v1));
+            uint64x2_t ok1 = vandq_u64(vcagtq_f64(vlim, v2), vcagtq_f64(vlim, v3));
             vok = vandq_u64(vok, vandq_u64(ok0, ok1));
 
-            int32x4x2_t out;
-            out.val[0] = vcombine_s32(vmovn_s64(vcvtnq_s64_f64(vx0)),
-                                      vmovn_s64(vcvtnq_s64_f64(vx1)));
-            out.val[1] = vcombine_s32(vmovn_s64(vcvtnq_s64_f64(vy0)),
-                                      vmovn_s64(vcvtnq_s64_f64(vy1)));
-            vst2q_s32((int32_t *) (dst + i), out);
+            vst1q_s32((int32_t *) (dst + i),
+                      vcombine_s32(vmovn_s64(vcvtnq_s64_f64(v0)), vmovn_s64(vcvtnq_s64_f64(v1))));
+            vst1q_s32((int32_t *) (dst + i + 2),
+                      vcombine_s32(vmovn_s64(vcvtnq_s64_f64(v2)), vmovn_s64(vcvtnq_s64_f64(v3))));
         }
         for (; i + 2 <= n; i += 2) {
-            int32x2x2_t p = vld2_s32((const int32_t *) (pt + i));
-            float64x2_t fx = vcvtq_f64_s64(vmovl_s32(p.val[0]));
-            float64x2_t fy = vcvtq_f64_s64(vmovl_s32(p.val[1]));
-            float64x2_t vx = vaddq_f64(vmulq_f64(vm00, fx), vm02);
-            float64x2_t vy = vaddq_f64(vmulq_f64(vm11, fy), vm12);
-            vok = vandq_u64(vok, vandq_u64(vcltq_f64(vabsq_f64(vx), vlim),
-                                           vcltq_f64(vabsq_f64(vy), vlim)));
-            int32x2x2_t out;
-            out.val[0] = vmovn_s64(vcvtnq_s64_f64(vx));
-            out.val[1] = vmovn_s64(vcvtnq_s64_f64(vy));
-            vst2_s32((int32_t *) (dst + i), out);
+            int32x4_t p0 = vld1q_s32((const int32_t *) (pt + i));
+            float64x2_t v0 = vaddq_f64(vmulq_f64(vsc, vcvtq_f64_s64(vmovl_s32(vget_low_s32(p0)))), vof);
+            float64x2_t v1 = vaddq_f64(vmulq_f64(vsc, vcvtq_f64_s64(vmovl_high_s32(p0))), vof);
+            vok = vandq_u64(vok, vandq_u64(vcagtq_f64(vlim, v0), vcagtq_f64(vlim, v1)));
+            vst1q_s32((int32_t *) (dst + i),
+                      vcombine_s32(vmovn_s64(vcvtnq_s64_f64(v0)), vmovn_s64(vcvtnq_s64_f64(v1))));
         }
     } else {
         float64x2_t vm00 = vdupq_n_f64(m[0][0]);
@@ -503,10 +521,8 @@ static bool outline_transform_2d(ASS_Outline *outline, const ASS_Outline *source
             float64x2_t vx1 = vaddq_f64(vfmaq_f64(vmulq_f64(vm00, fx1), vm01, fy1), vm02);
             float64x2_t vy1 = vaddq_f64(vfmaq_f64(vmulq_f64(vm10, fx1), vm11, fy1), vm12);
 
-            uint64x2_t ok0 = vandq_u64(vcltq_f64(vabsq_f64(vx0), vlim),
-                                       vcltq_f64(vabsq_f64(vy0), vlim));
-            uint64x2_t ok1 = vandq_u64(vcltq_f64(vabsq_f64(vx1), vlim),
-                                       vcltq_f64(vabsq_f64(vy1), vlim));
+            uint64x2_t ok0 = vandq_u64(vcagtq_f64(vlim, vx0), vcagtq_f64(vlim, vy0));
+            uint64x2_t ok1 = vandq_u64(vcagtq_f64(vlim, vx1), vcagtq_f64(vlim, vy1));
             vok = vandq_u64(vok, vandq_u64(ok0, ok1));
 
             int32x4x2_t out;
@@ -522,8 +538,7 @@ static bool outline_transform_2d(ASS_Outline *outline, const ASS_Outline *source
             float64x2_t fy = vcvtq_f64_s64(vmovl_s32(p.val[1]));
             float64x2_t vx = vaddq_f64(vfmaq_f64(vmulq_f64(vm00, fx), vm01, fy), vm02);
             float64x2_t vy = vaddq_f64(vfmaq_f64(vmulq_f64(vm10, fx), vm11, fy), vm12);
-            vok = vandq_u64(vok, vandq_u64(vcltq_f64(vabsq_f64(vx), vlim),
-                                           vcltq_f64(vabsq_f64(vy), vlim)));
+            vok = vandq_u64(vok, vandq_u64(vcagtq_f64(vlim, vx), vcagtq_f64(vlim, vy)));
             int32x2x2_t out;
             out.val[0] = vmovn_s64(vcvtnq_s64_f64(vx));
             out.val[1] = vmovn_s64(vcvtnq_s64_f64(vy));
@@ -538,66 +553,54 @@ static bool outline_transform_2d(ASS_Outline *outline, const ASS_Outline *source
 #if defined(ASS_ARMV7_VFP_LRINT)
     if (fabs(m[0][0]) < 1e100 && fabs(m[0][1]) < 1e100 && fabs(m[0][2]) < 1e100 &&
         fabs(m[1][0]) < 1e100 && fabs(m[1][1]) < 1e100 && fabs(m[1][2]) < 1e100) {
-        const uint32_t bias = (uint32_t) 1 << 27;
-        const uint32_t mask = ~((uint32_t) OUTLINE_MAX);
-        uint32_t oor = 0;
         if (m[0][1] == 0.0 && m[1][0] == 0.0) {
             double m00 = m[0][0], m02 = m[0][2], m11 = m[1][1], m12 = m[1][2];
             for (; i + 4 <= n; i += 4) {
-                double vx0 = m00 * pt[i + 0].x + m02;
-                double vy0 = m11 * pt[i + 0].y + m12;
-                double vx1 = m00 * pt[i + 1].x + m02;
-                double vy1 = m11 * pt[i + 1].y + m12;
-                double vx2 = m00 * pt[i + 2].x + m02;
-                double vy2 = m11 * pt[i + 2].y + m12;
-                double vx3 = m00 * pt[i + 3].x + m02;
-                double vy3 = m11 * pt[i + 3].y + m12;
-                int32_t ix0 = armv7_lrint(vx0), iy0 = armv7_lrint(vy0);
-                int32_t ix1 = armv7_lrint(vx1), iy1 = armv7_lrint(vy1);
-                int32_t ix2 = armv7_lrint(vx2), iy2 = armv7_lrint(vy2);
-                int32_t ix3 = armv7_lrint(vx3), iy3 = armv7_lrint(vy3);
-                dst[i + 0].x = ix0; dst[i + 0].y = iy0;
-                dst[i + 1].x = ix1; dst[i + 1].y = iy1;
-                dst[i + 2].x = ix2; dst[i + 2].y = iy2;
-                dst[i + 3].x = ix3; dst[i + 3].y = iy3;
-                oor |= ((uint32_t) ix0 + bias) | ((uint32_t) iy0 + bias) |
-                       ((uint32_t) ix1 + bias) | ((uint32_t) iy1 + bias) |
-                       ((uint32_t) ix2 + bias) | ((uint32_t) iy2 + bias) |
-                       ((uint32_t) ix3 + bias) | ((uint32_t) iy3 + bias);
+                double vx0 = m00 * pt[i + 0].x + m02, vy0 = m11 * pt[i + 0].y + m12;
+                double vx1 = m00 * pt[i + 1].x + m02, vy1 = m11 * pt[i + 1].y + m12;
+                double vx2 = m00 * pt[i + 2].x + m02, vy2 = m11 * pt[i + 2].y + m12;
+                double vx3 = m00 * pt[i + 3].x + m02, vy3 = m11 * pt[i + 3].y + m12;
+                armv7_lrint_pair_store(vx0, vy0, dst + i + 0);
+                armv7_lrint_pair_store(vx1, vy1, dst + i + 1);
+                armv7_lrint_pair_store(vx2, vy2, dst + i + 2);
+                armv7_lrint_pair_store(vx3, vy3, dst + i + 3);
             }
-            for (; i < n; i++) {
-                int32_t ix = armv7_lrint(m00 * pt[i].x + m02);
-                int32_t iy = armv7_lrint(m11 * pt[i].y + m12);
-                dst[i].x = ix;
-                dst[i].y = iy;
-                oor |= ((uint32_t) ix + bias) | ((uint32_t) iy + bias);
-            }
+            for (; i < n; i++)
+                armv7_lrint_pair_store(m00 * pt[i].x + m02, m11 * pt[i].y + m12, dst + i);
         } else {
             double m00 = m[0][0], m01 = m[0][1], m02 = m[0][2];
             double m10 = m[1][0], m11 = m[1][1], m12 = m[1][2];
             for (; i + 2 <= n; i += 2) {
                 double px0 = pt[i + 0].x, py0 = pt[i + 0].y;
                 double px1 = pt[i + 1].x, py1 = pt[i + 1].y;
-                double vx0 = m00 * px0 + m01 * py0 + m02;
-                double vy0 = m10 * px0 + m11 * py0 + m12;
-                double vx1 = m00 * px1 + m01 * py1 + m02;
-                double vy1 = m10 * px1 + m11 * py1 + m12;
-                int32_t ix0 = armv7_lrint(vx0), iy0 = armv7_lrint(vy0);
-                int32_t ix1 = armv7_lrint(vx1), iy1 = armv7_lrint(vy1);
-                dst[i + 0].x = ix0; dst[i + 0].y = iy0;
-                dst[i + 1].x = ix1; dst[i + 1].y = iy1;
-                oor |= ((uint32_t) ix0 + bias) | ((uint32_t) iy0 + bias) |
-                       ((uint32_t) ix1 + bias) | ((uint32_t) iy1 + bias);
+                armv7_lrint_pair_store(m00 * px0 + m01 * py0 + m02,
+                                       m10 * px0 + m11 * py0 + m12, dst + i + 0);
+                armv7_lrint_pair_store(m00 * px1 + m01 * py1 + m02,
+                                       m10 * px1 + m11 * py1 + m12, dst + i + 1);
             }
             for (; i < n; i++) {
                 double px = pt[i].x, py = pt[i].y;
-                int32_t ix = armv7_lrint(m00 * px + m01 * py + m02);
-                int32_t iy = armv7_lrint(m10 * px + m11 * py + m12);
-                dst[i].x = ix;
-                dst[i].y = iy;
-                oor |= ((uint32_t) ix + bias) | ((uint32_t) iy + bias);
+                armv7_lrint_pair_store(m00 * px + m01 * py + m02,
+                                       m10 * px + m11 * py + m12, dst + i);
             }
         }
+        // Fast NEON bounds check on stored coordinates (avoids per-point VFP->ARM vmov stalls).
+        const uint32_t bias = (uint32_t) 1 << 27;
+        const uint32_t mask = ~((uint32_t) OUTLINE_MAX);
+        uint32_t oor = 0;
+        size_t j = 0;
+#if defined(__ARM_NEON)
+        uint32x4_t vbias = vdupq_n_u32(bias);
+        uint32x4_t voor = vdupq_n_u32(0);
+        for (; j + 2 <= n; j += 2) {
+            uint32x4_t v = vreinterpretq_u32_s32(vld1q_s32((const int32_t *) (dst + j)));
+            voor = vorrq_u32(voor, vaddq_u32(v, vbias));
+        }
+        uint32x2_t o2 = vorr_u32(vget_low_u32(voor), vget_high_u32(voor));
+        oor = vget_lane_u32(o2, 0) | vget_lane_u32(o2, 1);
+#endif
+        for (; j < n; j++)
+            oor |= ((uint32_t) dst[j].x + bias) | ((uint32_t) dst[j].y + bias);
         if (oor & mask)
             i = 0;
     }
@@ -670,29 +673,27 @@ static inline void compute_points_hull(const ASS_Vector *pt, size_t n, ASS_Rect 
     int32_t x_max = INT32_MIN, y_max = INT32_MIN;
     size_t i = 0;
 #if defined(__ARM_NEON)
-    if (n >= 4) {
-        int32x4x2_t p0 = vld2q_s32((const int32_t *) pt);
-        int32x4_t vminx = p0.val[0], vmaxx = p0.val[0];
-        int32x4_t vminy = p0.val[1], vmaxy = p0.val[1];
-        for (i = 4; i + 4 <= n; i += 4) {
-            int32x4x2_t p = vld2q_s32((const int32_t *) (pt + i));
-            vminx = vminq_s32(vminx, p.val[0]);
-            vmaxx = vmaxq_s32(vmaxx, p.val[0]);
-            vminy = vminq_s32(vminy, p.val[1]);
-            vmaxy = vmaxq_s32(vmaxy, p.val[1]);
+    if (n >= 2) {
+        int32x4_t vmin = vld1q_s32((const int32_t *) pt);
+        int32x4_t vmax = vmin;
+        for (i = 2; i + 4 <= n; i += 4) {
+            int32x4_t p0 = vld1q_s32((const int32_t *) (pt + i));
+            int32x4_t p1 = vld1q_s32((const int32_t *) (pt + i + 2));
+            vmin = vminq_s32(vmin, vminq_s32(p0, p1));
+            vmax = vmaxq_s32(vmax, vmaxq_s32(p0, p1));
         }
-        int32x2_t minx2 = vmin_s32(vget_low_s32(vminx), vget_high_s32(vminx));
-        int32x2_t maxx2 = vmax_s32(vget_low_s32(vmaxx), vget_high_s32(vmaxx));
-        int32x2_t miny2 = vmin_s32(vget_low_s32(vminy), vget_high_s32(vminy));
-        int32x2_t maxy2 = vmax_s32(vget_low_s32(vmaxy), vget_high_s32(vmaxy));
-        minx2 = vpmin_s32(minx2, minx2);
-        maxx2 = vpmax_s32(maxx2, maxx2);
-        miny2 = vpmin_s32(miny2, miny2);
-        maxy2 = vpmax_s32(maxy2, maxy2);
-        x_min = vget_lane_s32(minx2, 0);
-        x_max = vget_lane_s32(maxx2, 0);
-        y_min = vget_lane_s32(miny2, 0);
-        y_max = vget_lane_s32(maxy2, 0);
+        if (i + 2 <= n) {
+            int32x4_t p0 = vld1q_s32((const int32_t *) (pt + i));
+            vmin = vminq_s32(vmin, p0);
+            vmax = vmaxq_s32(vmax, p0);
+            i += 2;
+        }
+        int32x2_t mn2 = vmin_s32(vget_low_s32(vmin), vget_high_s32(vmin));
+        int32x2_t mx2 = vmax_s32(vget_low_s32(vmax), vget_high_s32(vmax));
+        x_min = vget_lane_s32(mn2, 0);
+        y_min = vget_lane_s32(mn2, 1);
+        x_max = vget_lane_s32(mx2, 0);
+        y_max = vget_lane_s32(mx2, 1);
     }
 #endif
     for (; i < n; i++) {
@@ -715,20 +716,28 @@ static void transform_affine_checked(ASS_Vector *dst, const ASS_Vector *pt, size
 #if defined(__aarch64__) && defined(__ARM_NEON)
     (void) float_safe;
     if (axis_aligned) {
-        float64x2_t vm00 = vdupq_n_f64(m[0][0]);
-        float64x2_t vm02 = vdupq_n_f64(m[0][2]);
-        float64x2_t vm11 = vdupq_n_f64(m[1][1]);
-        float64x2_t vm12 = vdupq_n_f64(m[1][2]);
+        const double sc[2] = { m[0][0], m[1][1] };
+        const double of[2] = { m[0][2], m[1][2] };
+        float64x2_t vsc = vld1q_f64(sc);
+        float64x2_t vof = vld1q_f64(of);
         for (; i + 4 <= n; i += 4) {
-            int32x4x2_t p = vld2q_s32((const int32_t *) (pt + i));
-            float64x2_t vx0 = vfmaq_f64(vm02, vm00, vcvtq_f64_s64(vmovl_s32(vget_low_s32(p.val[0]))));
-            float64x2_t vy0 = vfmaq_f64(vm12, vm11, vcvtq_f64_s64(vmovl_s32(vget_low_s32(p.val[1]))));
-            float64x2_t vx1 = vfmaq_f64(vm02, vm00, vcvtq_f64_s64(vmovl_high_s32(p.val[0])));
-            float64x2_t vy1 = vfmaq_f64(vm12, vm11, vcvtq_f64_s64(vmovl_high_s32(p.val[1])));
-            int32x4x2_t out;
-            out.val[0] = vcombine_s32(vmovn_s64(vcvtnq_s64_f64(vx0)), vmovn_s64(vcvtnq_s64_f64(vx1)));
-            out.val[1] = vcombine_s32(vmovn_s64(vcvtnq_s64_f64(vy0)), vmovn_s64(vcvtnq_s64_f64(vy1)));
-            vst2q_s32((int32_t *) (dst + i), out);
+            int32x4_t p0 = vld1q_s32((const int32_t *) (pt + i));
+            int32x4_t p1 = vld1q_s32((const int32_t *) (pt + i + 2));
+            float64x2_t v0 = vfmaq_f64(vof, vsc, vcvtq_f64_s64(vmovl_s32(vget_low_s32(p0))));
+            float64x2_t v1 = vfmaq_f64(vof, vsc, vcvtq_f64_s64(vmovl_high_s32(p0)));
+            float64x2_t v2 = vfmaq_f64(vof, vsc, vcvtq_f64_s64(vmovl_s32(vget_low_s32(p1))));
+            float64x2_t v3 = vfmaq_f64(vof, vsc, vcvtq_f64_s64(vmovl_high_s32(p1)));
+            vst1q_s32((int32_t *) (dst + i),
+                      vcombine_s32(vmovn_s64(vcvtnq_s64_f64(v0)), vmovn_s64(vcvtnq_s64_f64(v1))));
+            vst1q_s32((int32_t *) (dst + i + 2),
+                      vcombine_s32(vmovn_s64(vcvtnq_s64_f64(v2)), vmovn_s64(vcvtnq_s64_f64(v3))));
+        }
+        for (; i + 2 <= n; i += 2) {
+            int32x4_t p0 = vld1q_s32((const int32_t *) (pt + i));
+            float64x2_t v0 = vfmaq_f64(vof, vsc, vcvtq_f64_s64(vmovl_s32(vget_low_s32(p0))));
+            float64x2_t v1 = vfmaq_f64(vof, vsc, vcvtq_f64_s64(vmovl_high_s32(p0)));
+            vst1q_s32((int32_t *) (dst + i),
+                      vcombine_s32(vmovn_s64(vcvtnq_s64_f64(v0)), vmovn_s64(vcvtnq_s64_f64(v1))));
         }
     } else {
         float64x2_t vm00 = vdupq_n_f64(m[0][0]), vm01 = vdupq_n_f64(m[0][1]), vm02 = vdupq_n_f64(m[0][2]);
@@ -1037,10 +1046,8 @@ static bool outline_transform_3d(ASS_Outline *outline, const ASS_Outline *source
         float64x2_t vx1 = vmulq_f64(vaddq_f64(vfmaq_f64(vmulq_f64(vm00, fx1), vm01, fy1), vm02), vw1);
         float64x2_t vy1 = vmulq_f64(vaddq_f64(vfmaq_f64(vmulq_f64(vm10, fx1), vm11, fy1), vm12), vw1);
 
-        uint64x2_t ok0 = vandq_u64(vcltq_f64(vabsq_f64(vx0), vlim),
-                                   vcltq_f64(vabsq_f64(vy0), vlim));
-        uint64x2_t ok1 = vandq_u64(vcltq_f64(vabsq_f64(vx1), vlim),
-                                   vcltq_f64(vabsq_f64(vy1), vlim));
+        uint64x2_t ok0 = vandq_u64(vcagtq_f64(vlim, vx0), vcagtq_f64(vlim, vy0));
+        uint64x2_t ok1 = vandq_u64(vcagtq_f64(vlim, vx1), vcagtq_f64(vlim, vy1));
         vok = vandq_u64(vok, vandq_u64(ok0, ok1));
 
         int32x4x2_t out;
@@ -1155,7 +1162,45 @@ void ass_outline_update_min_transformed_x(const ASS_Outline *outline,
                                           const double m[3][3],
                                           int32_t *min_x) {
     const ASS_Vector *pt = outline->points;
-    for (size_t i = 0; i < outline->n_points; i++) {
+    size_t n = outline->n_points;
+    size_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (n >= 4) {
+        float64x2_t vm00 = vdupq_n_f64(m[0][0]);
+        float64x2_t vm01 = vdupq_n_f64(m[0][1]);
+        float64x2_t vm02 = vdupq_n_f64(m[0][2]);
+        float64x2_t vm20 = vdupq_n_f64(m[2][0]);
+        float64x2_t vm21 = vdupq_n_f64(m[2][1]);
+        float64x2_t vm22 = vdupq_n_f64(m[2][2]);
+        float64x2_t vminz = vdupq_n_f64(0.1);
+        float64x2_t vneg_lim = vdupq_n_f64(-(double) OUTLINE_MAX);
+        float64x2_t vpos_lim = vdupq_n_f64((double) OUTLINE_MAX);
+        int32x4_t vminx = vdupq_n_s32(*min_x);
+        for (; i + 4 <= n; i += 4) {
+            int32x4x2_t p = vld2q_s32((const int32_t *) (pt + i));
+            float64x2_t fx0 = vcvtq_f64_s64(vmovl_s32(vget_low_s32(p.val[0])));
+            float64x2_t fy0 = vcvtq_f64_s64(vmovl_s32(vget_low_s32(p.val[1])));
+            float64x2_t fx1 = vcvtq_f64_s64(vmovl_high_s32(p.val[0]));
+            float64x2_t fy1 = vcvtq_f64_s64(vmovl_high_s32(p.val[1]));
+            float64x2_t z0 = vaddq_f64(vfmaq_f64(vmulq_f64(vm20, fx0), vm21, fy0), vm22);
+            float64x2_t z1 = vaddq_f64(vfmaq_f64(vmulq_f64(vm20, fx1), vm21, fy1), vm22);
+            float64x2_t x0 = vdivq_f64(vaddq_f64(vfmaq_f64(vmulq_f64(vm00, fx0), vm01, fy0), vm02),
+                                       vbslq_f64(vcgtq_f64(z0, vminz), z0, vminz));
+            float64x2_t x1 = vdivq_f64(vaddq_f64(vfmaq_f64(vmulq_f64(vm00, fx1), vm01, fy1), vm02),
+                                       vbslq_f64(vcgtq_f64(z1, vminz), z1, vminz));
+            uint64x2_t valid0 = vceqq_f64(x0, x0);
+            uint64x2_t valid1 = vceqq_f64(x1, x1);
+            float64x2_t cx0 = vminq_f64(vmaxq_f64(x0, vneg_lim), vpos_lim);
+            float64x2_t cx1 = vminq_f64(vmaxq_f64(x1, vneg_lim), vpos_lim);
+            int32x4_t ix = vcombine_s32(vmovn_s64(vcvtnq_s64_f64(cx0)),
+                                        vmovn_s64(vcvtnq_s64_f64(cx1)));
+            uint32x4_t vmask = vcombine_u32(vmovn_u64(valid0), vmovn_u64(valid1));
+            vminx = vbslq_s32(vmask, vminq_s32(vminx, ix), vminx);
+        }
+        *min_x = vminvq_s32(vminx);
+    }
+#endif
+    for (; i < n; i++) {
         double z = m[2][0] * pt[i].x + m[2][1] * pt[i].y + m[2][2];
         double x = (m[0][0] * pt[i].x + m[0][1] * pt[i].y + m[0][2]) / FFMAX(z, 0.1);
         if (ass_isnan(x))
@@ -1176,37 +1221,29 @@ void ass_outline_update_cbox(const ASS_Outline *outline, ASS_Rect *cbox)
     const ASS_Vector *pt = outline->points;
     size_t i = 0;
 #if defined(__ARM_NEON)
-    if (n >= 4) {
-        int32x4_t xmin = vdupq_n_s32(cbox->x_min);
-        int32x4_t xmax = vdupq_n_s32(cbox->x_max);
-        int32x4_t ymin = vdupq_n_s32(cbox->y_min);
-        int32x4_t ymax = vdupq_n_s32(cbox->y_max);
+    if (n >= 2) {
+        const int32_t init_min[4] = { cbox->x_min, cbox->y_min, cbox->x_min, cbox->y_min };
+        const int32_t init_max[4] = { cbox->x_max, cbox->y_max, cbox->x_max, cbox->y_max };
+        int32x4_t vmin = vld1q_s32(init_min);
+        int32x4_t vmax = vld1q_s32(init_max);
         for (; i + 4 <= n; i += 4) {
-            int32x4x2_t p = vld2q_s32((const int32_t *) (pt + i));
-            xmin = vminq_s32(xmin, p.val[0]);
-            xmax = vmaxq_s32(xmax, p.val[0]);
-            ymin = vminq_s32(ymin, p.val[1]);
-            ymax = vmaxq_s32(ymax, p.val[1]);
+            int32x4_t p0 = vld1q_s32((const int32_t *) (pt + i));
+            int32x4_t p1 = vld1q_s32((const int32_t *) (pt + i + 2));
+            vmin = vminq_s32(vmin, vminq_s32(p0, p1));
+            vmax = vmaxq_s32(vmax, vmaxq_s32(p0, p1));
         }
-#if defined(__aarch64__)
-        cbox->x_min = vminvq_s32(xmin);
-        cbox->x_max = vmaxvq_s32(xmax);
-        cbox->y_min = vminvq_s32(ymin);
-        cbox->y_max = vmaxvq_s32(ymax);
-#else
-        int32x2_t xmn = vmin_s32(vget_low_s32(xmin), vget_high_s32(xmin));
-        int32x2_t xmx = vmax_s32(vget_low_s32(xmax), vget_high_s32(xmax));
-        int32x2_t ymn = vmin_s32(vget_low_s32(ymin), vget_high_s32(ymin));
-        int32x2_t ymx = vmax_s32(vget_low_s32(ymax), vget_high_s32(ymax));
-        xmn = vpmin_s32(xmn, xmn);
-        xmx = vpmax_s32(xmx, xmx);
-        ymn = vpmin_s32(ymn, ymn);
-        ymx = vpmax_s32(ymx, ymx);
-        cbox->x_min = vget_lane_s32(xmn, 0);
-        cbox->x_max = vget_lane_s32(xmx, 0);
-        cbox->y_min = vget_lane_s32(ymn, 0);
-        cbox->y_max = vget_lane_s32(ymx, 0);
-#endif
+        if (i + 2 <= n) {
+            int32x4_t p0 = vld1q_s32((const int32_t *) (pt + i));
+            vmin = vminq_s32(vmin, p0);
+            vmax = vmaxq_s32(vmax, p0);
+            i += 2;
+        }
+        int32x2_t mn2 = vmin_s32(vget_low_s32(vmin), vget_high_s32(vmin));
+        int32x2_t mx2 = vmax_s32(vget_low_s32(vmax), vget_high_s32(vmax));
+        cbox->x_min = vget_lane_s32(mn2, 0);
+        cbox->y_min = vget_lane_s32(mn2, 1);
+        cbox->x_max = vget_lane_s32(mx2, 0);
+        cbox->y_max = vget_lane_s32(mx2, 1);
     }
 #endif
     for (; i < n; i++)
@@ -2280,5 +2317,24 @@ bool ass_outline_stroke(ASS_Outline *result, ASS_Outline *result1,
             return false;
     }
     assert(start == cur && cur == path->points + path->n_points);
+    // Shrink-to-fit stroked outlines to eliminate 2x-growth slack cached in outline_cache.
+    ASS_Outline *outs[2] = { result, result1 };
+    for (int k = 0; k < 2; k++) {
+        ASS_Outline *o = outs[k];
+        if (o->n_points && o->max_points > o->n_points + 64) {
+            ASS_Vector *np = realloc(o->points, o->n_points * sizeof(*np));
+            if (np) {
+                o->points = np;
+                o->max_points = o->n_points;
+            }
+        }
+        if (o->n_segments && o->max_segments > o->n_segments + 64) {
+            char *ns = realloc(o->segments, o->n_segments);
+            if (ns) {
+                o->segments = ns;
+                o->max_segments = o->n_segments;
+            }
+        }
+    }
     return true;
 }

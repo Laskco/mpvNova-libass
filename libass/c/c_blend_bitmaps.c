@@ -103,8 +103,18 @@ void ass_add_bitmaps_neon(uint8_t *restrict dst, ptrdiff_t dst_stride,
     uint8_t *end = dst + dst_stride * height;
     while (dst < end) {
         size_t x = 0;
-        for (; x + 16 <= width; x += 16)
+        for (; x + 32 <= width; x += 32) {
+            uint8x16_t d0 = vld1q_u8(dst + x);
+            uint8x16_t s0 = vld1q_u8(src + x);
+            uint8x16_t d1 = vld1q_u8(dst + x + 16);
+            uint8x16_t s1 = vld1q_u8(src + x + 16);
+            vst1q_u8(dst + x,      vqaddq_u8(d0, s0));
+            vst1q_u8(dst + x + 16, vqaddq_u8(d1, s1));
+        }
+        if (x + 16 <= width) {
             vst1q_u8(dst + x, vqaddq_u8(vld1q_u8(dst + x), vld1q_u8(src + x)));
+            x += 16;
+        }
         if (x + 8 <= width) {
             vst1_u8(dst + x, vqadd_u8(vld1_u8(dst + x), vld1_u8(src + x)));
             x += 8;
@@ -130,12 +140,25 @@ void ass_imul_bitmaps_neon(uint8_t *restrict dst, ptrdiff_t dst_stride,
     uint8_t *end = dst + dst_stride * height;
     while (dst < end) {
         size_t x = 0;
-        for (; x + 16 <= width; x += 16) {
+        for (; x + 32 <= width; x += 32) {
+            uint8x16_t vd0 = vld1q_u8(dst + x);
+            uint8x16_t vs0 = vmvnq_u8(vld1q_u8(src + x));
+            uint8x16_t vd1 = vld1q_u8(dst + x + 16);
+            uint8x16_t vs1 = vmvnq_u8(vld1q_u8(src + x + 16));
+            uint16x8_t lo0 = vmlal_u8(v255, vget_low_u8(vd0), vget_low_u8(vs0));
+            uint16x8_t hi0 = vmlal_u8(v255, vget_high_u8(vd0), vget_high_u8(vs0));
+            uint16x8_t lo1 = vmlal_u8(v255, vget_low_u8(vd1), vget_low_u8(vs1));
+            uint16x8_t hi1 = vmlal_u8(v255, vget_high_u8(vd1), vget_high_u8(vs1));
+            vst1q_u8(dst + x,      vcombine_u8(vshrn_n_u16(lo0, 8), vshrn_n_u16(hi0, 8)));
+            vst1q_u8(dst + x + 16, vcombine_u8(vshrn_n_u16(lo1, 8), vshrn_n_u16(hi1, 8)));
+        }
+        if (x + 16 <= width) {
             uint8x16_t vd = vld1q_u8(dst + x);
             uint8x16_t vs = vmvnq_u8(vld1q_u8(src + x));
             uint16x8_t lo = vmlal_u8(v255, vget_low_u8(vd), vget_low_u8(vs));
             uint16x8_t hi = vmlal_u8(v255, vget_high_u8(vd), vget_high_u8(vs));
             vst1q_u8(dst + x, vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8)));
+            x += 16;
         }
         if (x + 8 <= width) {
             uint8x8_t vd = vld1_u8(dst + x);
@@ -165,12 +188,25 @@ void ass_mul_bitmaps_neon(uint8_t *restrict dst, ptrdiff_t dst_stride,
     uint8_t *end = dst + dst_stride * height;
     while (dst < end) {
         size_t x = 0;
-        for (; x + 16 <= width; x += 16) {
+        for (; x + 32 <= width; x += 32) {
+            uint8x16_t a0 = vld1q_u8(src1 + x);
+            uint8x16_t b0 = vld1q_u8(src2 + x);
+            uint8x16_t a1 = vld1q_u8(src1 + x + 16);
+            uint8x16_t b1 = vld1q_u8(src2 + x + 16);
+            uint16x8_t lo0 = vmlal_u8(v255, vget_low_u8(a0), vget_low_u8(b0));
+            uint16x8_t hi0 = vmlal_u8(v255, vget_high_u8(a0), vget_high_u8(b0));
+            uint16x8_t lo1 = vmlal_u8(v255, vget_low_u8(a1), vget_low_u8(b1));
+            uint16x8_t hi1 = vmlal_u8(v255, vget_high_u8(a1), vget_high_u8(b1));
+            vst1q_u8(dst + x,      vcombine_u8(vshrn_n_u16(lo0, 8), vshrn_n_u16(hi0, 8)));
+            vst1q_u8(dst + x + 16, vcombine_u8(vshrn_n_u16(lo1, 8), vshrn_n_u16(hi1, 8)));
+        }
+        if (x + 16 <= width) {
             uint8x16_t v1 = vld1q_u8(src1 + x);
             uint8x16_t v2 = vld1q_u8(src2 + x);
             uint16x8_t lo = vmlal_u8(v255, vget_low_u8(v1), vget_low_u8(v2));
             uint16x8_t hi = vmlal_u8(v255, vget_high_u8(v1), vget_high_u8(v2));
             vst1q_u8(dst + x, vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8)));
+            x += 16;
         }
         if (x + 8 <= width) {
             uint8x8_t v1 = vld1_u8(src1 + x);

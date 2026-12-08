@@ -82,6 +82,21 @@ fill_solid_tile 32
     add \dst\().8h, \dst\().8h, \tmp\().8h
 .endm
 
+.macro calc_line2 dst0, dst1, src0, src1, delta, zero, full, tmp0, tmp1
+    add \tmp0\().8h, \src0\().8h, \delta\().8h
+    add \tmp1\().8h, \src1\().8h, \delta\().8h
+    smax \dst0\().8h, \src0\().8h, \zero\().8h
+    smax \dst1\().8h, \src1\().8h, \zero\().8h
+    smax \tmp0\().8h, \tmp0\().8h, \zero\().8h
+    smax \tmp1\().8h, \tmp1\().8h, \zero\().8h
+    smin \dst0\().8h, \dst0\().8h, \full\().8h
+    smin \dst1\().8h, \dst1\().8h, \full\().8h
+    smin \tmp0\().8h, \tmp0\().8h, \full\().8h
+    smin \tmp1\().8h, \tmp1\().8h, \full\().8h
+    add \dst0\().8h, \dst0\().8h, \tmp0\().8h
+    add \dst1\().8h, \dst1\().8h, \tmp1\().8h
+.endm
+
 /*
  * void fill_halfplane_tile(uint8_t *buf, ptrdiff_t stride,
  *                          int32_t a, int32_t b, int64_t c, int32_t scale);
@@ -119,35 +134,34 @@ function fill_halfplane_tile\tile_size\()_neon, export=1
     dup v2.8h, w2
     mls v0.8h, v1.8h, v2.8h
 
-    mov w6, (1 << \tile_order) - 8
-    msub w3, w2, w6, w3
     dup v1.8h, w5
     shl v2.8h, v2.8h, 3
     dup v3.8h, w3
+    sub v18.8h, v0.8h, v2.8h
+.if (1 << \tile_order) > 16
+    sub v19.8h, v18.8h, v2.8h
+    sub v20.8h, v19.8h, v2.8h
+.endif
 
     movi v4.8h, 0
     movi v5.8h, 1 << (6 - \tile_order), lsl 8
-.if (1 << \tile_order) > 16
-    sub x1, x1, (1 << \tile_order) - 16
-.endif
     mov w3, 1 << \tile_order
 0:
-.set pos, 0
-.rept (1 << \tile_order) / 16
-    calc_line v6, v0, v1, v4, v5, v16
-    sub v0.8h, v0.8h, v2.8h
-    calc_line v7, v0, v1, v4, v5, v16
+    calc_line2 v6, v7, v0, v18, v1, v4, v5, v16, v17
+    sub v0.8h, v0.8h, v3.8h
+    sub v18.8h, v18.8h, v3.8h
     uqshrn v6.8b, v6.8h, 7 - \tile_order
     uqshrn2 v6.16b, v7.8h, 7 - \tile_order
-.set pos, pos + 16
-.if pos == (1 << \tile_order)
-    st1 {v6.16b}, [x0]
-    sub v0.8h, v0.8h, v3.8h
+.if (1 << \tile_order) == 16
+    str q6, [x0]
 .else
-    st1 {v6.16b}, [x0], 16
-    sub v0.8h, v0.8h, v2.8h
+    calc_line2 v21, v22, v19, v20, v1, v4, v5, v16, v17
+    sub v19.8h, v19.8h, v3.8h
+    sub v20.8h, v20.8h, v3.8h
+    uqshrn v21.8b, v21.8h, 7 - \tile_order
+    uqshrn2 v21.16b, v22.8h, 7 - \tile_order
+    stp q6, q21, [x0]
 .endif
-.endr
     subs w3, w3, 1
     add x0, x0, x1
     b.ne 0b
@@ -187,7 +201,7 @@ fill_halfplane_tile 5, 32
     subs \tmp1, \abs_a, \size, lsl 8 - \tile_order
     csneg \tmp1, wzr, \tmp1, lt
     add \tmp1, \tmp1, 1 << (14 - \tile_order)
-    lsl \tmp1, \tmp1, 2 * \tile_order - 5
+    lsl \tmp1, \tmp1, 2 * \tile_order - 6
     dup \vtmp1\().8h, \tmp1
 
     mul \tmp2, \abs_b, \size
@@ -203,8 +217,8 @@ fill_halfplane_tile 5, 32
     sub \tmp2, \sum, \tmp2, lsl 1
     mul \sum, \sum, \tmp1
     mul \tmp2, \tmp2, \tmp1
-    sub \sum, \size, \sum, asr 16
-    sub \tmp2, \size, \tmp2, asr 16
+    sub \sum, \size, \sum, asr 15
+    sub \tmp2, \size, \tmp2, asr 15
     dup \vtmp2\().8h, \sum
     dup \vtmp3\().8h, \tmp2
 
@@ -212,9 +226,8 @@ fill_halfplane_tile 5, 32
     dup \vtmp4\().8h, \size
 .set pos, 0
 .rept (1 << \tile_order) / 8
-    smull \vtmp5\().4s, \vc\().4h, \vtmp1\().4h
-    smull2 \vtmp6\().4s, \vc\().8h, \vtmp1\().8h
-    uzp2 \vtmp5\().8h, \vtmp5\().8h, \vtmp6\().8h
+    sqdmulh \vtmp5\().8h, \vc\().8h, \vtmp1\().8h
+    ldr q22, [\res]
     add \vtmp6\().8h, \vtmp5\().8h, \vtmp2\().8h
     add \vtmp5\().8h, \vtmp5\().8h, \vtmp3\().8h
     smax \vtmp6\().8h, \vtmp6\().8h, \zero\().8h
@@ -222,9 +235,8 @@ fill_halfplane_tile 5, 32
     smin \vtmp6\().8h, \vtmp6\().8h, \vtmp4\().8h
     smin \vtmp5\().8h, \vtmp5\().8h, \vtmp4\().8h
     add \vtmp5\().8h, \vtmp5\().8h, \vtmp6\().8h
-    ld1 {\vtmp6\().8h}, [\res]
-    add \vtmp6\().8h, \vtmp6\().8h, \vtmp5\().8h
-    st1 {\vtmp6\().8h}, [\res], 16
+    add v22.8h, v22.8h, \vtmp5\().8h
+    str q22, [\res], 16
 .set pos, pos + 16
 .if pos < (2 << \tile_order)
     sub \vc\().8h, \vc\().8h, \van\().8h
@@ -362,21 +374,30 @@ function fill_generic_tile\tile_size\()_neon, export=1
     add w5, w5, w5
     dup v6.8h, w6
     dup v7.8h, w5
+    dup v21.8h, w7
     add v3.8h, v3.8h, v6.8h
-4:
-.set pos, 0
-.rept (1 << \tile_order) / 8
-    calc_line v16, v3, v7, v0, v1, v17
-    ld1 {v17.8h}, [x8]
-    ssra v17.8h, v16.8h, 7 - \tile_order
-    st1 {v17.8h}, [x8], 16
-.set pos, pos + 16
-.if pos < (2 << \tile_order)
-    sub v3.8h, v3.8h, v4.8h
-.else
-    sub v3.8h, v3.8h, v5.8h
+    sub v18.8h, v3.8h, v4.8h
+.if (1 << \tile_order) > 16
+    sub v19.8h, v18.8h, v4.8h
+    sub v20.8h, v19.8h, v4.8h
 .endif
-.endr
+4:
+    ldp q22, q23, [x8]
+    calc_line2 v16, v24, v3, v18, v7, v0, v1, v17, v25
+    sub v3.8h, v3.8h, v21.8h
+    sub v18.8h, v18.8h, v21.8h
+    ssra v22.8h, v16.8h, 7 - \tile_order
+    ssra v23.8h, v24.8h, 7 - \tile_order
+    stp q22, q23, [x8], 32
+.if (1 << \tile_order) > 16
+    ldp q22, q23, [x8]
+    calc_line2 v16, v24, v19, v20, v7, v0, v1, v17, v25
+    sub v19.8h, v19.8h, v21.8h
+    sub v20.8h, v20.8h, v21.8h
+    ssra v22.8h, v16.8h, 7 - \tile_order
+    ssra v23.8h, v24.8h, 7 - \tile_order
+    stp q22, q23, [x8], 32
+.endif
     cmp x8, x9
     b.ne 4b
     sub v3.8h, v3.8h, v6.8h
@@ -396,32 +417,68 @@ function fill_generic_tile\tile_size\()_neon, export=1
 
     lsl w4, w4, 8
     add x3, sp, delta_offs
-.if (1 << \tile_order) > 16
-    sub x1, x1, (1 << \tile_order) - 16
-.endif
-    mov w2, 1 << \tile_order
+    mov w2, 1 << (\tile_order - 1)
 8:
     ldrsh w5, [x3], 2
+    ldrsh w6, [x3], 2
     add w4, w4, w5
     dup v2.8h, w4
-.set pos, 0
-.rept (1 << \tile_order) / 16
-    ld1 {v0.8h, v1.8h}, [sp], 32
+    add w4, w4, w6
+    dup v3.8h, w4
+.if (1 << \tile_order) == 16
+    ldp q0, q1, [sp], 32
+    ldp q4, q5, [sp], 32
     add v0.8h, v0.8h, v2.8h
     add v1.8h, v1.8h, v2.8h
+    add v4.8h, v4.8h, v3.8h
+    add v5.8h, v5.8h, v3.8h
     abs v0.8h, v0.8h
     abs v1.8h, v1.8h
+    abs v4.8h, v4.8h
+    abs v5.8h, v5.8h
     uqxtn v0.8b, v0.8h
     uqxtn2 v0.16b, v1.8h
-.set pos, pos + 16
-.if pos == (1 << \tile_order)
-    st1 {v0.16b}, [x0]
-.else
-    st1 {v0.16b}, [x0], 16
-.endif
-.endr
-    subs w2, w2, 1
+    uqxtn v4.8b, v4.8h
+    uqxtn2 v4.16b, v5.8h
+    str q0, [x0]
     add x0, x0, x1
+    str q4, [x0]
+    add x0, x0, x1
+.else
+    ldp q0, q1, [sp], 32
+    ldp q4, q5, [sp], 32
+    add v0.8h, v0.8h, v2.8h
+    add v1.8h, v1.8h, v2.8h
+    add v4.8h, v4.8h, v2.8h
+    add v5.8h, v5.8h, v2.8h
+    abs v0.8h, v0.8h
+    abs v1.8h, v1.8h
+    abs v4.8h, v4.8h
+    abs v5.8h, v5.8h
+    uqxtn v0.8b, v0.8h
+    uqxtn2 v0.16b, v1.8h
+    uqxtn v4.8b, v4.8h
+    uqxtn2 v4.16b, v5.8h
+    stp q0, q4, [x0]
+    add x0, x0, x1
+    ldp q0, q1, [sp], 32
+    ldp q4, q5, [sp], 32
+    add v0.8h, v0.8h, v3.8h
+    add v1.8h, v1.8h, v3.8h
+    add v4.8h, v4.8h, v3.8h
+    add v5.8h, v5.8h, v3.8h
+    abs v0.8h, v0.8h
+    abs v1.8h, v1.8h
+    abs v4.8h, v4.8h
+    abs v5.8h, v5.8h
+    uqxtn v0.8b, v0.8h
+    uqxtn2 v0.16b, v1.8h
+    uqxtn v4.8b, v4.8h
+    uqxtn2 v4.16b, v5.8h
+    stp q0, q4, [x0]
+    add x0, x0, x1
+.endif
+    subs w2, w2, 1
     b.ne 8b
     add sp, sp, buf_size - delta_offs
     ret
@@ -459,11 +516,27 @@ fill_generic_tile 5, 32
 
 .macro merge_tile tile_size
 function merge_tile\tile_size\()_neon, export=1
-.rept \tile_size - 1
-    merge_line x0, x2, \tile_size
+.if \tile_size == 16
+.rept 8
+    ldr q0, [x0]
+    ldr q2, [x0, x1]
+    ldp q1, q3, [x2], 32
+    umax v0.16b, v0.16b, v1.16b
+    umax v2.16b, v2.16b, v3.16b
+    str q0, [x0]
+    str q2, [x0, x1]
+    add x0, x0, x1, lsl 1
+.endr
+.else
+.rept 32
+    ldp q0, q1, [x0]
+    ldp q2, q3, [x2], 32
+    umax v0.16b, v0.16b, v2.16b
+    umax v1.16b, v1.16b, v3.16b
+    stp q0, q1, [x0]
     add x0, x0, x1
 .endr
-    merge_line x0, x2, \tile_size
+.endif
     ret
 endfunc
 .endm

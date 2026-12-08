@@ -84,12 +84,48 @@ static inline bool add_node(DrawingTokenList *list, ASS_TokenType type, ASS_Vect
     return true;
 }
 
+static inline bool parse_d6_coord(const char **str, int32_t *out)
+{
+    const char *p = *str;
+    while (*p == ' ' || (unsigned) (*p - '\t') < 5U)
+        p++;
+    const char *start = p;
+    bool neg = false;
+    if (*p == '-') {
+        neg = true;
+        p++;
+    } else if (*p == '+') {
+        p++;
+    }
+    uint32_t val = 0;
+    int digits = 0;
+    while ((unsigned) (*p - '0') < 10U) {
+        if (digits < 7)
+            val = val * 10U + (uint32_t) (*p - '0');
+        digits++;
+        p++;
+    }
+    if (digits > 0 && digits <= 7 && *p != '.' && *p != 'e' && *p != 'E' &&
+        *p != 'x' && *p != 'X' && val <= 2000000U) {
+        int32_t iv = neg ? -(int32_t) val : (int32_t) val;
+        *out = iv * 64;
+        *str = p;
+        return true;
+    }
+    (void) start;
+    double d;
+    if (!mystrtod((char **) str, &d))
+        return false;
+    *out = double_to_d6(d);
+    return true;
+}
+
 static inline bool get_point(const char **str, ASS_Vector *point)
 {
-    double x, y;
-    if (!mystrtod((char **) str, &x) || !mystrtod((char **) str, &y))
+    int32_t x, y;
+    if (!parse_d6_coord(str, &x) || !parse_d6_coord(str, &y))
         return false;
-    *point = (ASS_Vector) {double_to_d6(x), double_to_d6(y)};
+    *point = (ASS_Vector) {x, y};
     return true;
 }
 
@@ -305,13 +341,65 @@ static bool drawing_add_curve(ASS_Outline *outline, ASS_Rect *cbox,
 bool ass_drawing_parse(ASS_Outline *outline, ASS_Rect *cbox,
                        const char *text, ASS_Library *lib)
 {
-    if (!ass_outline_alloc(outline, DRAWING_INITIAL_POINTS, DRAWING_INITIAL_SEGMENTS))
-        return false;
     rectangle_reset(cbox);
 
     DrawingTokenList tokens;
     drawing_tokens_init(&tokens);
     drawing_tokenize(text, &tokens);
+
+    // Pass 1: count exact points & segments to avoid reallocs and slack RAM.
+    size_t need_points = 0, need_segments = 0;
+    bool count_started = false;
+    for (size_t i = 0; i < tokens.count; ) {
+        switch (tokens.data[i].type) {
+        case TOKEN_MOVE_NC:
+            i++;
+            break;
+        case TOKEN_MOVE:
+            if (count_started) {
+                need_segments++;
+                count_started = false;
+            }
+            i++;
+            break;
+        case TOKEN_LINE:
+            need_points += count_started ? 1 : 2;
+            need_segments++;
+            count_started = true;
+            i++;
+            break;
+        case TOKEN_CUBIC_BEZIER:
+        case TOKEN_B_SPLINE:
+            need_points += count_started ? 3 : 4;
+            need_segments++;
+            count_started = true;
+            i += 3;
+            break;
+        case TOKEN_EXTEND_SPLINE:
+            need_points += count_started ? 3 : 4;
+            need_segments++;
+            count_started = true;
+            i++;
+            break;
+        }
+    }
+    if (count_started)
+        need_segments++;
+
+    if (!need_points || !need_segments) {
+        for (size_t i = 0; i < tokens.count; i++) {
+            ASS_Vector p = tokens.data[i].point;
+            rectangle_update(cbox, p.x, p.y, p.x, p.y);
+        }
+        ass_outline_clear(outline);
+        drawing_tokens_free(&tokens);
+        return true;
+    }
+
+    if (!ass_outline_alloc(outline, need_points, need_segments)) {
+        drawing_tokens_free(&tokens);
+        return false;
+    }
 
     bool started = false;
     ASS_Vector pen = {0, 0};
