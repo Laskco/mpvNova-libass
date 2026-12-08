@@ -53,28 +53,31 @@ static inline ass_hashcode ass_hash_buf(const void *buf, size_t len, ass_hashcod
 #include "ass_cache_template.h"
 #undef ASS_POD_KEY_HASH
 
-_Static_assert(offsetof(BitmapHashKey, clip_align) + sizeof(((BitmapHashKey *) 0)->clip_align) ==
-               sizeof(OutlineHashValue *) + 6 * sizeof(ASS_Vector) + sizeof(int),
-               "BitmapHashKey must have no interior padding");
-_Static_assert(offsetof(BorderHashKey, border) + sizeof(((BorderHashKey *) 0)->border) ==
-               sizeof(OutlineHashValue *) + 2 * sizeof(int) + sizeof(ASS_Vector),
-               "BorderHashKey must have no interior padding");
-_Static_assert(sizeof(FilterDesc) == 4 * sizeof(int) + sizeof(ASS_Vector),
-               "FilterDesc must have no padding");
-_Static_assert(sizeof(BitmapRef) == 2 * sizeof(Bitmap *) + 2 * sizeof(ASS_Vector),
-               "BitmapRef must have no padding");
-_Static_assert(offsetof(FaceSizeMetricsHashKey, face_index) + sizeof(int) ==
-               sizeof(double) + sizeof(ASS_Font *) + sizeof(int),
-               "FaceSizeMetricsHashKey must have no interior padding");
-_Static_assert(offsetof(GlyphMetricsHashKey, glyph_index) + sizeof(int) ==
-               sizeof(double) + sizeof(ASS_Font *) + 2 * sizeof(int),
-               "GlyphMetricsHashKey must have no interior padding");
-_Static_assert(offsetof(GlyphHashKey, flags) + sizeof(unsigned) ==
-               sizeof(double) + sizeof(ASS_Font *) + 4 * sizeof(int) + sizeof(unsigned),
-               "GlyphHashKey must have no interior padding");
-_Static_assert(offsetof(EventHashKey, margin_v) + sizeof(int) ==
-               2 * sizeof(long long) + sizeof(uint32_t) + 4 * sizeof(int),
-               "EventHashKey prefix must have no interior padding");
+#define ASS_STATIC_ASSERT(cond, name) \
+    typedef char ass_static_assert_##name[(cond) ? 1 : -1]
+
+ASS_STATIC_ASSERT(offsetof(BitmapHashKey, clip_align) + sizeof(((BitmapHashKey *) 0)->clip_align) ==
+                  sizeof(OutlineHashValue *) + 6 * sizeof(ASS_Vector) + sizeof(int),
+                  bitmap_hash_key_no_padding);
+ASS_STATIC_ASSERT(offsetof(BorderHashKey, border) + sizeof(((BorderHashKey *) 0)->border) ==
+                  sizeof(OutlineHashValue *) + 2 * sizeof(int) + sizeof(ASS_Vector),
+                  border_hash_key_no_padding);
+ASS_STATIC_ASSERT(sizeof(FilterDesc) == 4 * sizeof(int) + sizeof(ASS_Vector),
+                  filter_desc_no_padding);
+ASS_STATIC_ASSERT(sizeof(BitmapRef) == 2 * sizeof(Bitmap *) + 2 * sizeof(ASS_Vector),
+                  bitmap_ref_no_padding);
+ASS_STATIC_ASSERT(offsetof(FaceSizeMetricsHashKey, face_index) + sizeof(int) ==
+                  sizeof(double) + sizeof(ASS_Font *) + sizeof(int),
+                  face_size_metrics_hash_key_no_padding);
+ASS_STATIC_ASSERT(offsetof(GlyphMetricsHashKey, glyph_index) + sizeof(int) ==
+                  sizeof(double) + sizeof(ASS_Font *) + 2 * sizeof(int),
+                  glyph_metrics_hash_key_no_padding);
+ASS_STATIC_ASSERT(offsetof(GlyphHashKey, flags) + sizeof(unsigned) ==
+                  sizeof(double) + sizeof(ASS_Font *) + 4 * sizeof(int) + sizeof(unsigned),
+                  glyph_hash_key_no_padding);
+ASS_STATIC_ASSERT(offsetof(EventHashKey, margin_v) + sizeof(int) ==
+                  2 * sizeof(long long) + sizeof(uint32_t) + 4 * sizeof(int),
+                  event_hash_key_no_padding);
 
 static ass_hashcode bitmap_hash(void *buf, ass_hashcode hval)
 {
@@ -121,8 +124,10 @@ static ass_hashcode filter_hash(void *buf, ass_hashcode hval)
     return ass_hash_buf(buf, sizeof(FilterDesc), hval);
 }
 
+#define ASS_POD_COMPOSITE_COMPARE
 #define CREATE_COMPARISON_FUNCTIONS
 #include "ass_cache_template.h"
+#undef ASS_POD_COMPOSITE_COMPARE
 
 // font cache
 static bool font_key_move(void *dst, void *src)

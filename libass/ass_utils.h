@@ -79,6 +79,12 @@
     #define ASSUME(x) (void)0
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+    #define ASS_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+    #define ASS_UNLIKELY(x) (x)
+#endif
+
 typedef struct {
     const char *str;
     size_t len;

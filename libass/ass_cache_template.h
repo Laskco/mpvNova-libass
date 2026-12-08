@@ -144,6 +144,7 @@ START(border, border_hash_key)
 END(BorderHashKey)
 
 // describes post-combining effects
+#ifndef ASS_POD_COMPOSITE_COMPARE
 START(filter, filter_desc)
     GENERIC(int, flags)
     GENERIC(int, be)
@@ -160,6 +161,7 @@ START(bitmap_ref, bitmap_ref_key)
     VECTOR(pos)
     VECTOR(pos_o)
 END(BitmapRef)
+#endif
 #endif
 
 #ifndef ASS_POD_KEY_HASH

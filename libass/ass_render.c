@@ -203,7 +203,11 @@ ASS_Renderer *ass_renderer_init(ASS_Library *library)
     priv->prev_images_valid = true;
     {
         static uint32_t next_renderer_uid = 1;
+#ifdef ASS_EVENT_THREADS
         uint32_t uid = __atomic_fetch_add(&next_renderer_uid, 1, __ATOMIC_RELAXED);
+#else
+        uint32_t uid = next_renderer_uid++;
+#endif
         priv->bitmap_id_prefix = (uint64_t) uid << 40;
     }
 
@@ -4565,8 +4569,6 @@ render_event(RenderContext *state, ASS_Event *event,
     return true;
 }
 
-static ASS_Image *ass_free_image(ASS_Image *img);
-
 struct event_construct {
     RenderContext *state;
     ASS_Event *event;
@@ -5201,6 +5203,21 @@ ass_start_frame(ASS_Renderer *render_priv, ASS_Track *track,
     check_cache_limits(render_priv, &render_priv->cache);
 
     return true;
+}
+
+static inline bool event_in_transparent_plateau(const ASS_Renderer *priv,
+                                                const ASS_Event *event,
+                                                long long now)
+{
+    const ASS_RenderPriv *known = event->render_priv;
+    if (known && known->timed_text == event->Text &&
+        known->timed_look == priv->look_generation &&
+        known->transparent_until > known->transparent_from) {
+        long long rel = now - event->Start;
+        if (rel >= known->transparent_from && rel < known->transparent_until)
+            return true;
+    }
+    return false;
 }
 
 #ifdef ASS_EVENT_THREADS
@@ -5864,21 +5881,6 @@ bool ass_run_blur_slices(ASS_Renderer *renderer, BlurSliceFunc *fn, void *ctx,
     memset(&pool->slice, 0, sizeof(pool->slice));
     pthread_mutex_unlock(&pool->lock);
     return true;
-}
-
-static inline bool event_in_transparent_plateau(const ASS_Renderer *priv,
-                                                const ASS_Event *event,
-                                                long long now)
-{
-    const ASS_RenderPriv *known = event->render_priv;
-    if (known && known->timed_text == event->Text &&
-        known->timed_look == priv->look_generation &&
-        known->transparent_until > known->transparent_from) {
-        long long rel = now - event->Start;
-        if (rel >= known->transparent_from && rel < known->transparent_until)
-            return true;
-    }
-    return false;
 }
 
 static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,

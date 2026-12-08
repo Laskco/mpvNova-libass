@@ -311,7 +311,7 @@ bool ass_outline_add_point(ASS_Outline *outline, ASS_Vector pt, char segment)
     if (!vec_in_range(pt, OUTLINE_MAX))
         return false;
 
-    if (__builtin_expect(outline->n_points >= outline->max_points, 0) &&
+    if (ASS_UNLIKELY(outline->n_points >= outline->max_points) &&
         !outline_grow_points(outline))
         return false;
     outline->points[outline->n_points] = pt;
@@ -327,7 +327,7 @@ bool ass_outline_add_point(ASS_Outline *outline, ASS_Vector pt, char segment)
 bool ass_outline_add_segment(ASS_Outline *outline, char segment)
 {
     assert(outline->max_segments);
-    if (__builtin_expect(outline->n_segments >= outline->max_segments, 0) &&
+    if (ASS_UNLIKELY(outline->n_segments >= outline->max_segments) &&
         !outline_grow_segments(outline))
         return false;
     outline->segments[outline->n_segments] = segment;

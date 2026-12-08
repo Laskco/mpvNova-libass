@@ -557,7 +557,7 @@ void ass_blur ## N ## _horz16_neon(int16_t *restrict dst, const int16_t *restric
     ASSUME(!((uintptr_t) src % 16)); \
     ASSUME(src_width > 0 && src_height > 0); \
     uint16_t uc0 = 0; \
-    if (__builtin_expect(!neon_blur_sym_c0(param, N, &uc0), 0)) { \
+    if (ASS_UNLIKELY(!neon_blur_sym_c0(param, N, &uc0))) { \
         ass_blur ## N ## _horz16_c(dst, src, src_width, src_height, param); \
         return; \
     } \
@@ -668,7 +668,7 @@ void ass_blur ## N ## _vert16_neon(int16_t *restrict dst, const int16_t *restric
     ASSUME(!((uintptr_t) src % 16)); \
     ASSUME(src_width > 0 && src_height > 0); \
     uint16_t uc0 = 0; \
-    if (__builtin_expect(!neon_blur_sym_c0(param, N, &uc0), 0)) { \
+    if (ASS_UNLIKELY(!neon_blur_sym_c0(param, N, &uc0))) { \
         ass_blur ## N ## _vert16_c(dst, src, src_width, src_height, param); \
         return; \
     } \
