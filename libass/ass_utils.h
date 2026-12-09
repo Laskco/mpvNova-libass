@@ -232,9 +232,14 @@ static inline long ass_lrint(double x)
     // VCVTR follows FPSCR rounding, unlike truncating VCVT. Android's 32-bit
     // libm fallback otherwise saves/restores the FP environment per point.
     if (x >= INT32_MIN && x <= INT32_MAX) {
-        union { float reg; int32_t value; } rounded;
-        __asm__ volatile("vcvtr.s32.f64 %0, %P1" : "=t"(rounded.reg) : "w"(x));
-        return rounded.value;
+        int32_t value;
+        float reg;
+        __asm__ volatile(
+            "vcvtr.s32.f64 %1, %P2\n\t"
+            "vmov %0, %1"
+            : "=r"(value), "=&t"(reg)
+            : "w"(x));
+        return value;
     }
     return lrint(x);
 #else

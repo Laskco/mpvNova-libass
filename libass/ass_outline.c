@@ -429,20 +429,23 @@ static inline int32_t armv7_lrint(double x)
 {
     int32_t r;
     float s;
-    __asm__("vcvtr.s32.f64 %0, %P1" : "=t"(s) : "w"(x));
-    __asm__("vmov %0, %1" : "=r"(r) : "t"(s));
+    __asm__ volatile(
+        "vcvtr.s32.f64 %1, %P2\n\t"
+        "vmov %0, %1"
+        : "=r"(r), "=&t"(s)
+        : "w"(x));
     return r;
 }
 
 static inline void armv7_lrint_pair_store(double x, double y, ASS_Vector *dst)
 {
     float sx, sy;
-    __asm__(
-        "vcvtr.s32.f64 %0, %P2\n\t"
-        "vcvtr.s32.f64 %1, %P3\n\t"
-        "vstr %0, [%4]\n\t"
-        "vstr %1, [%4, #4]\n\t"
-        : "=&t"(sx), "=&t"(sy)
+    __asm__ volatile(
+        "vcvtr.s32.f64 %0, %P3\n\t"
+        "vcvtr.s32.f64 %1, %P4\n\t"
+        "vstr %0, [%5]\n\t"
+        "vstr %1, [%5, #4]\n\t"
+        : "=&t"(sx), "=&t"(sy), "=m"(*dst)
         : "w"(x), "w"(y), "r"(dst)
         : "memory");
 }
