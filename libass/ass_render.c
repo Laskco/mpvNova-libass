@@ -5845,6 +5845,7 @@ bool ass_run_vertical_filter(ASS_Renderer *renderer, FilterFunc *plain,
     pool->job_kind = JOB_IDLE;
     memset(&pool->vertical, 0, sizeof(pool->vertical));
     pthread_mutex_unlock(&pool->lock);
+    drain_worker_messages(pool);
     return true;
 }
 
@@ -5880,6 +5881,7 @@ bool ass_run_blur_slices(ASS_Renderer *renderer, BlurSliceFunc *fn, void *ctx,
     pool->job_kind = JOB_IDLE;
     memset(&pool->slice, 0, sizeof(pool->slice));
     pthread_mutex_unlock(&pool->lock);
+    drain_worker_messages(pool);
     return true;
 }
 
@@ -6234,6 +6236,7 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
         pthread_cond_wait(&pool->done, &pool->lock);
     pool->job_kind = JOB_IDLE;
     pthread_mutex_unlock(&pool->lock);
+    drain_worker_messages(pool);
     if (dominant_slot >= 0) {
         // Pool is JOB_IDLE now: render the dominant heavy event on owner so all 4 cores
         // can slice its Gaussian blur.
@@ -6258,7 +6261,6 @@ static bool render_events_parallel(ASS_Renderer *priv, ASS_Track *track,
             h->cost_us = pool->events[i].cost_us;
         }
     }
-    drain_worker_messages(pool);
     {
         uint64_t work_ns = main_ns;
         bool valid = main_ns != UINT64_MAX;
