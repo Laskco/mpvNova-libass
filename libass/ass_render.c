@@ -1970,59 +1970,158 @@ static bool clip_window_moving(const RenderContext *state, const BitmapHashKey *
     return m->moving;
 }
 
-static void set_bitmap_clip(RenderContext *state, GlyphInfo *info,
+static bool set_bitmap_clip(RenderContext *state, GlyphInfo *info,
                             ASS_Vector pos, BitmapHashKey *key,
-                            const FilterDesc *filter)
+                            const FilterDesc *filter,
+                            const double m_raw[3][3])
 {
     key->clip_align = 0;
     key->clip_min = key->clip_max = (ASS_Vector) {0, 0};
 #ifndef ASS_DISABLE_CLIP_CULLING
     ASS_Renderer *r = state->renderer;
-    // Collision shifts, inverse clipping, backgrounds and shadows need their
-    // own dependency bounds. Keep their established rendering path unchanged.
-    if (!state->clip_drawing_text.str || state->clip_drawing_mode ||
-        state->clip_mode || state->detect_collisions ||
+    // Collision shifts and backgrounds need their own dependency bounds.
+    if (state->detect_collisions ||
         state->evt_type != EVENT_POSITIONED ||
-        (filter->flags & FILTER_NONZERO_SHADOW) || info->border_style != 1 ||
-        info->be > 16)
-        return;
-    // Cropping individual glyphs can move a multi-glyph composite's blur
-    // sampling origin. Keep that path unchanged, including shaped clusters.
-    if (!r->experimental_edges &&
-        (state->text_info.length != 1 || state->text_info.glyphs[0].next))
-        return;
+        info->border_style != 1 ||
+        info->be > 16 ||
+        r->settings.frame_width <= 0 ||
+        r->settings.frame_height <= 0)
+        return true;
 
-    double cmin_x, cmin_y, cmax_x, cmax_y;
-    if (!get_vector_clip_bounds(state, &cmin_x, &cmin_y, &cmax_x, &cmax_y))
-        return;
+    double vis_x0 = 0.0;
+    double vis_y0 = 0.0;
+    double vis_x1 = r->settings.frame_width;
+    double vis_y1 = r->settings.frame_height;
+    bool has_rect_clip = false;
+    if (!state->clip_mode) {
+        if (state->clip_x0 > vis_x0) {
+            vis_x0 = state->clip_x0;
+            has_rect_clip = true;
+        }
+        if (state->clip_y0 > vis_y0) {
+            vis_y0 = state->clip_y0;
+            has_rect_clip = true;
+        }
+        if (state->clip_x1 < vis_x1) {
+            vis_x1 = state->clip_x1;
+            has_rect_clip = true;
+        }
+        if (state->clip_y1 < vis_y1) {
+            vis_y1 = state->clip_y1;
+            has_rect_clip = true;
+        }
+    }
+    double vx0, vy0, vx1, vy1;
+    bool has_vec_clip = get_vector_clip_bounds(state, &vx0, &vy0, &vx1, &vy1);
+    if (has_vec_clip) {
+        vis_x0 = FFMAX(vis_x0, floor(vx0));
+        vis_y0 = FFMAX(vis_y0, floor(vy0));
+        vis_x1 = FFMIN(vis_x1, ceil(vx1));
+        vis_y1 = FFMIN(vis_y1, ceil(vy1));
+    }
 
     int pad_x = 0, pad_y = 0, align_x = 1, align_y = 1;
     double r2x = restore_blur(filter->blur_x);
     double r2y = filter->blur_y == filter->blur_x ? r2x : restore_blur(filter->blur_y);
+    bool has_blur = r2x > 0.001 || r2y > 0.001 || info->be > 0;
+    // Cropping individual glyphs can move a multi-glyph composite's blur
+    // sampling origin in Mode 0. Keep blurred multi-glyph composites uncropped,
+    // including shaped clusters.
+    if (has_blur && !r->experimental_edges &&
+        (state->text_info.length != 1 || state->text_info.glyphs[0].next))
+        return true;
+
+    if (vis_x0 >= vis_x1 || vis_y0 >= vis_y1)
+        return false;
+
     if (r2x > 0.001 || r2y > 0.001) {
+        if (!isfinite(r2x) || !isfinite(r2y) || r2x > 65536.0 || r2y > 65536.0)
+            return true;
         int blur_mode = r->experimental_edges;
-        ass_gaussian_blur_bounds(r2x, blur_mode, &pad_x, &align_x);
+        if (r2x > 0.001)
+            ass_gaussian_blur_bounds(r2x, blur_mode, &pad_x, &align_x);
         if (r2y == r2x) {
             pad_y = pad_x;
             align_y = align_x;
-        } else {
+        } else if (r2y > 0.001) {
             ass_gaussian_blur_bounds(r2y, blur_mode, &pad_y, &align_y);
         }
     }
-    pad_x += info->be + 6;
-    pad_y += info->be + 6;
-    int64_t x0 = (int64_t) floor(cmin_x) - pos.x - pad_x;
-    int64_t y0 = (int64_t) floor(cmin_y) - pos.y - pad_y;
-    int64_t x1 = (int64_t) ceil(cmax_x) - pos.x + pad_x;
-    int64_t y1 = (int64_t) ceil(cmax_y) - pos.y + pad_y;
+    int64_t total_pad_x = (int64_t) pad_x + info->be + 6;
+    int64_t total_pad_y = (int64_t) pad_y + info->be + 6;
+    if (filter->flags & FILTER_NONZERO_SHADOW) {
+        total_pad_x += (llabs((int64_t) filter->shadow.x) + 63) / 64;
+        total_pad_y += (llabs((int64_t) filter->shadow.y) + 63) / 64;
+    }
+
+    double box_area = 0.0;
+    bool need_crop = has_vec_clip || has_rect_clip;
+    if (m_raw && key->outline &&
+        key->outline->cbox.x_min <= key->outline->cbox.x_max &&
+        key->outline->cbox.y_min <= key->outline->cbox.y_max &&
+        m_raw[2][0] == 0.0 && m_raw[2][1] == 0.0 && m_raw[2][2] > 0.0) {
+        const ASS_Rect *cb = &key->outline->cbox;
+        double inv_z = 1.0 / (64.0 * m_raw[2][2]);
+        double bx0 = DBL_MAX, by0 = DBL_MAX;
+        double bx1 = -DBL_MAX, by1 = -DBL_MAX;
+        for (int c = 0; c < 4; c++) {
+            double ux = (c & 1) ? cb->x_max : cb->x_min;
+            double uy = (c & 2) ? cb->y_max : cb->y_min;
+            double sx = (m_raw[0][0] * ux + m_raw[0][1] * uy + m_raw[0][2]) * inv_z;
+            double sy = (m_raw[1][0] * ux + m_raw[1][1] * uy + m_raw[1][2]) * inv_z;
+            if (!isfinite(sx) || !isfinite(sy))
+                return true;
+            bx0 = FFMIN(bx0, sx);
+            by0 = FFMIN(by0, sy);
+            bx1 = FFMAX(bx1, sx);
+            by1 = FFMAX(by1, sy);
+        }
+        if (bx1 < vis_x0 - total_pad_x - 2.0 || bx0 > vis_x1 + total_pad_x + 2.0 ||
+            by1 < vis_y0 - total_pad_y - 2.0 || by0 > vis_y1 + total_pad_y + 2.0)
+            return false;
+        box_area = (bx1 - bx0) * (by1 - by0);
+        bool extends_outside =
+            bx0 < vis_x0 - total_pad_x || bx1 > vis_x1 + total_pad_x ||
+            by0 < vis_y0 - total_pad_y || by1 > vis_y1 + total_pad_y;
+        if (!extends_outside) {
+            need_crop = false;
+        } else if (has_vec_clip) {
+            need_crop = true;
+        } else {
+            double cx0 = FFMAX(bx0, vis_x0 - total_pad_x);
+            double cy0 = FFMAX(by0, vis_y0 - total_pad_y);
+            double cx1 = FFMIN(bx1, vis_x1 + total_pad_x);
+            double cy1 = FFMIN(by1, vis_y1 + total_pad_y);
+            double clip_area = FFMAX(0.0, cx1 - cx0) * FFMAX(0.0, cy1 - cy0);
+            // For rect-clip / off-screen bounds, only crop oversized glyphs
+            // where cropping materially shrinks the rasterized bitmap, keeping
+            // small glyphs uncropped for full bitmap cache reuse.
+            need_crop = box_area > 65536.0 && clip_area < box_area * 0.75;
+        }
+    }
+    if (!need_crop)
+        return true;
+
+    int64_t x0 = (int64_t) floor(vis_x0) - pos.x - total_pad_x;
+    int64_t y0 = (int64_t) floor(vis_y0) - pos.y - total_pad_y;
+    int64_t x1 = (int64_t) ceil(vis_x1) - pos.x + total_pad_x;
+    int64_t y1 = (int64_t) ceil(vis_y1) - pos.y + total_pad_y;
     if (x0 < INT32_MIN || y0 < INT32_MIN || x1 > INT32_MAX || y1 > INT32_MAX)
-        return;
-    if (clip_window_moving(state, key, pos, filter, x0, y0, x1, y1))
-        return;
+        return true;
+    if (box_area <= 1024.0 * 1024.0 &&
+        clip_window_moving(state, key, pos, filter, x0, y0, x1, y1))
+        return true;
     key->clip_min = (ASS_Vector) {x0, y0};
     key->clip_max = (ASS_Vector) {x1, y1};
     key->clip_align = FFMAX(align_x, align_y);
+#else
+    (void) state;
+    (void) info;
+    (void) pos;
+    (void) filter;
+    (void) m_raw;
 #endif
+    return true;
 }
 
 static bool set_bitmap_clip_box(RenderContext *state, const GlyphInfo *info,
@@ -2276,22 +2375,25 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
     if (!quantize_transform(m, pos, offset, first, pos_shift, matrix_shift, &key))
         return false;
 
-    set_bitmap_clip(state, info, *pos, &key, filter);
     int raster_tol = pos_shift ?
         (render_priv->experimental_edges >= 2 ? 4 * RASTERIZER_PRECISION : 2 * RASTERIZER_PRECISION) :
         RASTERIZER_PRECISION;
-    state->allow_outline_approx = pos_shift != 0;
-    state->rasterizer.outline_error = raster_tol;
-    info->bm = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
-    state->rasterizer.outline_error = RASTERIZER_PRECISION;
-    state->allow_outline_approx = false;
-    if (!info->bm || !info->bm->buffer)
+    if (set_bitmap_clip(state, info, *pos, &key, filter, m2)) {
+        state->allow_outline_approx = pos_shift != 0;
+        state->rasterizer.outline_error = raster_tol;
+        info->bm = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
+        state->rasterizer.outline_error = RASTERIZER_PRECISION;
+        state->allow_outline_approx = false;
+        if (!info->bm || !info->bm->buffer)
+            info->bm = NULL;
+    } else {
         info->bm = NULL;
+    }
 
     *pos_o = *pos;
 
     OutlineHashKey ol_key;
-    double m_box_raw[3][3];
+    double m_ol_raw[3][3];
     bool is_outline_box = false;
     if (flags & FILTER_BORDER_STYLE_3) {
         if (skip_outline_box || !(flags & (FILTER_NONZERO_BORDER | FILTER_NONZERO_SHADOW)))
@@ -2333,7 +2435,7 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
             m[i][1] = m1[i][1] * scale.y;
             m[i][2] = m1[i][0] * offset.x + m1[i][1] * offset.y + m1[i][2];
         }
-        memcpy(m_box_raw, m, sizeof(m_box_raw));
+        memcpy(m_ol_raw, m, sizeof(m_ol_raw));
     } else {
         if (!(flags & FILTER_NONZERO_BORDER))
             return true;
@@ -2405,6 +2507,7 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
             m[i][1] = ldexp(m2[i][1], -k->scale_ord_y);
             m[i][2] = m2[i][2];
         }
+        memcpy(m_ol_raw, m, sizeof(m_ol_raw));
     }
 
     key.outline = ass_cache_get(render_priv->cache.outline_cache, &ol_key, render_priv);
@@ -2413,10 +2516,12 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
         return true;
 
     if (is_outline_box) {
-        if (!set_bitmap_clip_box(state, info, *pos_o, &key, filter, m_box_raw, false, NULL))
+        if (!set_bitmap_clip_box(state, info, *pos_o, &key, filter, m_ol_raw, false, NULL))
             return true;
-    } else {
-        set_bitmap_clip(state, info, *pos_o, &key, filter);
+    } else if (!set_bitmap_clip(state, info, *pos_o, &key, filter, m_ol_raw)) {
+        info->bm_o = NULL;
+        *pos_o = *pos;
+        return true;
     }
     state->allow_outline_approx = pos_shift != 0;
     state->rasterizer.outline_error = raster_tol;
