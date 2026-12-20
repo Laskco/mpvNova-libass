@@ -2025,21 +2025,152 @@ static void set_bitmap_clip(RenderContext *state, GlyphInfo *info,
 #endif
 }
 
-static void
+static bool set_bitmap_clip_box(RenderContext *state, const GlyphInfo *info,
+                                ASS_Vector pos_o, BitmapHashKey *key,
+                                const FilterDesc *filter,
+                                const double m_raw[3][3],
+                                bool single_box, bool *covers_clip)
+{
+    key->clip_align = 0;
+    key->clip_min = key->clip_max = (ASS_Vector) {0, 0};
+    if (covers_clip)
+        *covers_clip = false;
+#ifndef ASS_DISABLE_CLIP_CULLING
+    ASS_Renderer *r = state->renderer;
+    if (state->detect_collisions ||
+        state->evt_type != EVENT_POSITIONED ||
+        info->be > 16 ||
+        r->settings.frame_width <= 0 ||
+        r->settings.frame_height <= 0)
+        return true;
+
+    double vis_x0 = 0.0;
+    double vis_y0 = 0.0;
+    double vis_x1 = r->settings.frame_width;
+    double vis_y1 = r->settings.frame_height;
+    if (!state->clip_mode) {
+        vis_x0 = FFMAX(vis_x0, (double) state->clip_x0);
+        vis_y0 = FFMAX(vis_y0, (double) state->clip_y0);
+        vis_x1 = FFMIN(vis_x1, (double) state->clip_x1);
+        vis_y1 = FFMIN(vis_y1, (double) state->clip_y1);
+    }
+    double vx0, vy0, vx1, vy1;
+    if (get_vector_clip_bounds(state, &vx0, &vy0, &vx1, &vy1)) {
+        vis_x0 = FFMAX(vis_x0, floor(vx0));
+        vis_y0 = FFMAX(vis_y0, floor(vy0));
+        vis_x1 = FFMIN(vis_x1, ceil(vx1));
+        vis_y1 = FFMIN(vis_y1, ceil(vy1));
+    }
+    if (vis_x0 >= vis_x1 || vis_y0 >= vis_y1)
+        return false;
+
+    int pad_x = 0, pad_y = 0, align_x = 1, align_y = 1;
+    double r2x = restore_blur(filter->blur_x);
+    double r2y = filter->blur_y == filter->blur_x ? r2x : restore_blur(filter->blur_y);
+    bool has_blur = r2x > 0.001 || r2y > 0.001 || info->be > 0;
+    if (r2x > 0.001 || r2y > 0.001) {
+        if (!isfinite(r2x) || !isfinite(r2y) || r2x > 65536.0 || r2y > 65536.0)
+            return true;
+        int blur_mode = r->experimental_edges;
+        if (r2x > 0.001)
+            ass_gaussian_blur_bounds(r2x, blur_mode, &pad_x, &align_x);
+        if (r2y == r2x) {
+            pad_y = pad_x;
+            align_y = align_x;
+        } else if (r2y > 0.001) {
+            ass_gaussian_blur_bounds(r2y, blur_mode, &pad_y, &align_y);
+        }
+    }
+    pad_x += info->be + 6 + (int) ((llabs((int64_t) filter->shadow.x) + 63) / 64);
+    pad_y += info->be + 6 + (int) ((llabs((int64_t) filter->shadow.y) + 63) / 64);
+
+    bool affine = m_raw[2][0] == 0.0 && m_raw[2][1] == 0.0 && m_raw[2][2] > 0.0;
+    bool axis_aligned = affine && m_raw[0][1] == 0.0 && m_raw[1][0] == 0.0;
+    double box_area = 0.0;
+    bool need_crop = true;
+    if (affine) {
+        double inv_z = 1.0 / (64.0 * m_raw[2][2]);
+        double bx0 = DBL_MAX, by0 = DBL_MAX;
+        double bx1 = -DBL_MAX, by1 = -DBL_MAX;
+        for (int c = 0; c < 4; c++) {
+            double ux = (c & 1) ? 64.0 : 0.0;
+            double uy = (c & 2) ? 64.0 : 0.0;
+            double sx = (m_raw[0][0] * ux + m_raw[0][1] * uy + m_raw[0][2]) * inv_z;
+            double sy = (m_raw[1][0] * ux + m_raw[1][1] * uy + m_raw[1][2]) * inv_z;
+            if (!isfinite(sx) || !isfinite(sy))
+                return true;
+            bx0 = FFMIN(bx0, sx);
+            by0 = FFMIN(by0, sy);
+            bx1 = FFMAX(bx1, sx);
+            by1 = FFMAX(by1, sy);
+        }
+        if (bx1 < vis_x0 - pad_x || bx0 > vis_x1 + pad_x ||
+            by1 < vis_y0 - pad_y || by0 > vis_y1 + pad_y)
+            return false;
+        box_area = (bx1 - bx0) * (by1 - by0);
+        if (bx0 >= vis_x0 - pad_x && bx1 <= vis_x1 + pad_x &&
+            by0 >= vis_y0 - pad_y && by1 <= vis_y1 + pad_y)
+            need_crop = false;
+        if (covers_clip && axis_aligned &&
+            bx0 <= vis_x0 - pad_x - 2.0 && bx1 >= vis_x1 + pad_x + 2.0 &&
+            by0 <= vis_y0 - pad_y - 2.0 && by1 >= vis_y1 + pad_y + 2.0)
+            *covers_clip = true;
+    }
+
+    if (!need_crop)
+        return true;
+
+    // Cropping individual boxes when blurred can shift multi-box blur sampling
+    // origins in Mode 0; keep uncropped unless single_box, experimental_edges,
+    // or the box completely saturates the padded visible clip window (a constant
+    // 0xFF field is invariant to blur sampling origin).
+    bool full_cover = covers_clip && *covers_clip;
+    if (has_blur && !single_box && !full_cover && !r->experimental_edges) {
+        if (covers_clip)
+            *covers_clip = false;
+        return true;
+    }
+
+    int64_t x0 = (int64_t) floor(vis_x0) - pos_o.x - pad_x;
+    int64_t y0 = (int64_t) floor(vis_y0) - pos_o.y - pad_y;
+    int64_t x1 = (int64_t) ceil(vis_x1) - pos_o.x + pad_x;
+    int64_t y1 = (int64_t) ceil(vis_y1) - pos_o.y + pad_y;
+    if (x0 < INT32_MIN || y0 < INT32_MIN || x1 > INT32_MAX || y1 > INT32_MAX) {
+        if (covers_clip)
+            *covers_clip = false;
+        return true;
+    }
+    if (box_area <= 1024.0 * 1024.0 &&
+        clip_window_moving(state, key, pos_o, filter, x0, y0, x1, y1)) {
+        if (covers_clip)
+            *covers_clip = false;
+        return true;
+    }
+    key->clip_min = (ASS_Vector) {x0, y0};
+    key->clip_max = (ASS_Vector) {x1, y1};
+    key->clip_align = FFMAX(1 << r->engine.align_order, FFMAX(align_x, align_y));
+#endif
+    return true;
+}
+
+static bool
 get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
                  int32_t *leftmost_x,
                  ASS_Vector *pos, ASS_Vector *pos_o,
                  ASS_DVector *offset, bool first, int flags,
-                 const FilterDesc *filter)
+                 const FilterDesc *filter, bool skip_outline_box,
+                 double out_m1[3][3])
 {
     ASS_Renderer *render_priv = state->renderer;
 
     if (!info->outline || info->symbol == '\n' || info->symbol == 0 || info->skip)
-        return;
+        return false;
 
     double m1[3][3], m2[3][3], m[3][3];
     const ASS_Transform *tr = &info->transform;
     calc_transform_matrix(state, info, m1);
+    if (out_m1)
+        memcpy(out_m1, m1, sizeof(m1));
     for (int i = 0; i < 3; i++) {
         m2[i][0] = m1[i][0] * tr->scale.x;
         m2[i][1] = m1[i][1] * tr->scale.y;
@@ -2121,7 +2252,7 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
                     }
                     if (tx + rx + pad_x < vis_x0 || tx - rx - pad_x > vis_x1 ||
                         ty + ry + pad_y < vis_y0 || ty - ry - pad_y > vis_y1)
-                        return;
+                        return false;
                 }
             }
         }
@@ -2143,7 +2274,7 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
     BitmapHashKey key = {0};
     key.outline = info->outline;
     if (!quantize_transform(m, pos, offset, first, pos_shift, matrix_shift, &key))
-        return;
+        return false;
 
     set_bitmap_clip(state, info, *pos, &key, filter);
     int raster_tol = pos_shift ?
@@ -2160,10 +2291,13 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
     *pos_o = *pos;
 
     OutlineHashKey ol_key;
+    double m_box_raw[3][3];
+    bool is_outline_box = false;
     if (flags & FILTER_BORDER_STYLE_3) {
-        if (!(flags & (FILTER_NONZERO_BORDER | FILTER_NONZERO_SHADOW)))
-            return;
+        if (skip_outline_box || !(flags & (FILTER_NONZERO_BORDER | FILTER_NONZERO_SHADOW)))
+            return true;
 
+        is_outline_box = true;
         ol_key.type = OUTLINE_BOX;
 
         ASS_DVector bord = {
@@ -2199,9 +2333,10 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
             m[i][1] = m1[i][1] * scale.y;
             m[i][2] = m1[i][0] * offset.x + m1[i][1] * offset.y + m1[i][2];
         }
+        memcpy(m_box_raw, m, sizeof(m_box_raw));
     } else {
         if (!(flags & FILTER_NONZERO_BORDER))
-            return;
+            return true;
 
         ol_key.type = OUTLINE_BORDER;
         BorderHashKey *k = &ol_key.u.border;
@@ -2257,12 +2392,12 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
         bord_x = ldexp(bord_x, k->scale_ord_x);
         bord_y = ldexp(bord_y, k->scale_ord_y);
         if (!(bord_x < OUTLINE_MAX && bord_y < OUTLINE_MAX))
-            return;
+            return true;
         k->border.x = ass_lrint(bord_x / STROKER_PRECISION);
         k->border.y = ass_lrint(bord_y / STROKER_PRECISION);
         if (!k->border.x && !k->border.y) {
             info->bm_o = info->bm;
-            return;
+            return true;
         }
 
         for (int i = 0; i < 3; i++) {
@@ -2275,9 +2410,14 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
     key.outline = ass_cache_get(render_priv->cache.outline_cache, &ol_key, render_priv);
     if (!key.outline || !key.outline->valid ||
             !quantize_transform(m, pos_o, offset, false, pos_shift, matrix_shift, &key))
-        return;
+        return true;
 
-    set_bitmap_clip(state, info, *pos_o, &key, filter);
+    if (is_outline_box) {
+        if (!set_bitmap_clip_box(state, info, *pos_o, &key, filter, m_box_raw, false, NULL))
+            return true;
+    } else {
+        set_bitmap_clip(state, info, *pos_o, &key, filter);
+    }
     state->allow_outline_approx = pos_shift != 0;
     state->rasterizer.outline_error = raster_tol;
     info->bm_o = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
@@ -2288,6 +2428,7 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
         *pos_o = *pos;
     } else if (!info->bm)
         *pos = *pos_o;
+    return true;
 }
 
 static inline size_t outline_size(const ASS_Outline* outline)
@@ -3527,6 +3668,219 @@ static void set_composite_viewport(RenderContext *state, CombinedBitmapInfo *inf
     }
 }
 
+typedef struct {
+    bool active;
+    bool covered_clip;
+    bool emitted_any;
+    const GlyphInfo *first_ref;
+    double first_m1[3][3];
+    double first_u0, first_u1;
+    const GlyphInfo *last_ref;
+    double last_m1[3][3];
+    double last_u0, last_u1;
+    double offs_x, offs_y;
+    double bord_x, bord_y, height;
+    double min_u0, max_u1;
+} Border3BoxRun;
+
+static void append_bitmap_ref(CombinedBitmapInfo *current_info,
+                              Bitmap *bm, Bitmap *bm_o,
+                              ASS_Vector pos, ASS_Vector pos_o)
+{
+    if (!bm && !bm_o)
+        return;
+    if (current_info->bitmap_count >= current_info->max_bitmap_count) {
+        if (!current_info->bitmaps) {
+            BitmapRef *allocated = malloc(MAX_SUB_BITMAPS_INITIAL * sizeof(BitmapRef));
+            if (!allocated)
+                return;
+            allocated[0] = current_info->inline_bitmap;
+            current_info->bitmaps = allocated;
+            current_info->max_bitmap_count = MAX_SUB_BITMAPS_INITIAL;
+        } else {
+            size_t new_size = 2 * current_info->max_bitmap_count;
+            if (!ASS_REALLOC_ARRAY(current_info->bitmaps, new_size))
+                return;
+            current_info->max_bitmap_count = new_size;
+        }
+    }
+    BitmapRef *dst_ref = current_info->bitmaps ?
+        &current_info->bitmaps[current_info->bitmap_count] :
+        &current_info->inline_bitmap;
+    dst_ref->bm    = bm;
+    dst_ref->bm_o  = bm_o;
+    dst_ref->pos   = pos;
+    dst_ref->pos_o = pos_o;
+    current_info->bitmap_count++;
+
+    current_info->x = FFMIN(current_info->x, pos.x);
+    current_info->y = FFMIN(current_info->y, pos.y);
+}
+
+static bool emit_border3_box_span(RenderContext *state,
+                                  CombinedBitmapInfo *current_info,
+                                  const GlyphInfo *ref,
+                                  const double ref_m1[3][3],
+                                  double bord_y, double height,
+                                  double u0, double u1,
+                                  const ASS_DVector *offset,
+                                  bool single_box,
+                                  bool *emitted_any,
+                                  bool *covered_clip)
+{
+    ASS_Renderer *render_priv = state->renderer;
+    const FilterDesc *filter = &current_info->filter;
+    double span = u1 - u0;
+    if (!(span > 0.0 && isfinite(span)))
+        return false;
+
+    ASS_DVector scale = {
+        span / 64.0,
+        (height + 2.0 * bord_y) / 64.0,
+    };
+    ASS_DVector box_off = {
+        u0 - ref->shift.x,
+        -bord_y - ref->asc,
+    };
+    double m[3][3], m_raw[3][3];
+    for (int i = 0; i < 3; i++) {
+        m[i][0] = ref_m1[i][0] * scale.x;
+        m[i][1] = ref_m1[i][1] * scale.y;
+        m[i][2] = ref_m1[i][0] * box_off.x + ref_m1[i][1] * box_off.y + ref_m1[i][2];
+    }
+    memcpy(m_raw, m, sizeof(m_raw));
+
+    int pos_shift = 0;
+    int matrix_shift = 0;
+    if (render_priv->experimental_edges) {
+        double r2 = (filter->blur_x || filter->blur_y) ?
+            FFMAX(restore_blur(filter->blur_x), restore_blur(filter->blur_y)) : 0.0;
+        if (ref->drawing_text.str || r2 >= 1.25)
+            pos_shift = render_priv->experimental_edges >= 2 ? SUBPIXEL_ORDER : SUBPIXEL_ORDER - 1;
+        if (render_priv->experimental_edges >= 2 && r2 >= 2.0)
+            matrix_shift = 2;
+        else if (render_priv->experimental_edges == 1 && r2 >= 2.5)
+            matrix_shift = 1;
+    }
+    int raster_tol = pos_shift ?
+        (render_priv->experimental_edges >= 2 ? 4 * RASTERIZER_PRECISION : 2 * RASTERIZER_PRECISION) :
+        RASTERIZER_PRECISION;
+
+    OutlineHashKey ol_key = {0};
+    ol_key.type = OUTLINE_BOX;
+    BitmapHashKey key = {0};
+    key.outline = ass_cache_get(render_priv->cache.outline_cache, &ol_key, render_priv);
+    ASS_Vector pos_o = {0, 0};
+    ASS_DVector off_copy = *offset;
+    if (!key.outline || !key.outline->valid ||
+            !quantize_transform(m, &pos_o, &off_copy, false, pos_shift, matrix_shift, &key))
+        return false;
+
+    bool covers = false;
+    if (!set_bitmap_clip_box(state, ref, pos_o, &key, filter, m_raw, single_box, &covers))
+        return false;
+
+    state->allow_outline_approx = pos_shift != 0;
+    state->rasterizer.outline_error = raster_tol;
+    Bitmap *bm_o = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
+    state->rasterizer.outline_error = RASTERIZER_PRECISION;
+    state->allow_outline_approx = false;
+    if (!bm_o || !bm_o->buffer)
+        return false;
+
+    append_bitmap_ref(current_info, NULL, bm_o, pos_o, pos_o);
+    *emitted_any = true;
+    if (covers)
+        *covered_clip = true;
+    return true;
+}
+
+static void flush_border3_box_run(RenderContext *state,
+                                  CombinedBitmapInfo *current_info,
+                                  Border3BoxRun *run,
+                                  const ASS_DVector *offset,
+                                  bool is_final_for_run)
+{
+    if (!run->active || !current_info) {
+        run->active = false;
+        return;
+    }
+    run->active = false;
+    if (run->covered_clip)
+        return;
+
+    bool same_box = run->first_ref == run->last_ref;
+    bool first_single = is_final_for_run && !run->emitted_any && same_box;
+    // Emit the exact leftmost box first so its subpixel left edge matches stock
+    // libass bit-for-bit; if it already saturates the entire padded clip window,
+    // skip the interior bridge and rightmost box completely.
+    emit_border3_box_span(state, current_info, run->first_ref, run->first_m1,
+                          run->bord_y, run->height, run->first_u0, run->first_u1,
+                          offset, first_single, &run->emitted_any, &run->covered_clip);
+    if (same_box || run->covered_clip)
+        return;
+
+    // When the leftmost and rightmost glyph boxes do not touch, bridge the
+    // interior with one box inset >= 2px inside both end boxes so the outer AA
+    // edges remain owned exclusively by the exact original end boxes.
+    if (run->first_u1 < run->last_u0) {
+        double bridge_u0 = run->first_u1 - 128.0;
+        double bridge_u1 = run->last_u0 + 128.0;
+        if (bridge_u0 < run->first_u0 + 128.0)
+            bridge_u0 = run->first_u0 + 128.0;
+        if (bridge_u1 > run->last_u1 - 128.0)
+            bridge_u1 = run->last_u1 - 128.0;
+        if (bridge_u1 > bridge_u0) {
+            emit_border3_box_span(state, current_info, run->first_ref, run->first_m1,
+                                  run->bord_y, run->height, bridge_u0, bridge_u1,
+                                  offset, false, &run->emitted_any, &run->covered_clip);
+            if (run->covered_clip)
+                return;
+        }
+    }
+
+    emit_border3_box_span(state, current_info, run->last_ref, run->last_m1,
+                          run->bord_y, run->height, run->last_u0, run->last_u1,
+                          offset, false, &run->emitted_any, &run->covered_clip);
+}
+
+static bool border3_box_y_outside_clip(RenderContext *state,
+                                       const GlyphInfo *info,
+                                       const FilterDesc *filter,
+                                       double bord_y, double height)
+{
+    ASS_Renderer *r = state->renderer;
+    if (state->detect_collisions ||
+        state->evt_type != EVENT_POSITIONED ||
+        info->be > 16 ||
+        r->settings.frame_height <= 0)
+        return false;
+
+    double vis_y0 = 0.0;
+    double vis_y1 = r->settings.frame_height;
+    if (!state->clip_mode) {
+        vis_y0 = FFMAX(vis_y0, (double) state->clip_y0);
+        vis_y1 = FFMIN(vis_y1, (double) state->clip_y1);
+    }
+    double vx0, vy0, vx1, vy1;
+    if (get_vector_clip_bounds(state, &vx0, &vy0, &vx1, &vy1)) {
+        vis_y0 = FFMAX(vis_y0, floor(vy0));
+        vis_y1 = FFMIN(vis_y1, ceil(vy1));
+    }
+    int pad_y = 0, dummy_align = 1;
+    double r2y = restore_blur(filter->blur_y);
+    if (r2y > 0.001) {
+        if (!isfinite(r2y) || r2y > 65536.0)
+            return false;
+        ass_gaussian_blur_bounds(r2y, r->experimental_edges, &pad_y, &dummy_align);
+    }
+    pad_y += info->be + 6 + (int) ((llabs((int64_t) filter->shadow.y) + 63) / 64);
+    double by0 = (info->pos.y - bord_y - info->asc) / 64.0;
+    double by1 = (info->pos.y + height - info->asc + bord_y) / 64.0;
+    return isfinite(by0) && isfinite(by1) &&
+           by0 <= vis_y0 - pad_y - 2.0 && by1 >= vis_y1 + pad_y + 2.0;
+}
+
 static void render_and_combine_glyphs(RenderContext *state,
                                       double device_x, double device_y)
 {
@@ -3536,9 +3890,11 @@ static void render_and_combine_glyphs(RenderContext *state,
     device_x = (device_x - left) * render_priv->par_scale_x + left;
     unsigned nb_bitmaps = 0;
     bool new_run = true;
+    bool has_offset = false;
     CombinedBitmapInfo *combined_info = text_info->combined_bitmaps;
     CombinedBitmapInfo *current_info = NULL;
-    ASS_DVector offset;
+    ASS_DVector offset = {0, 0};
+    Border3BoxRun box_run = {0};
     for (int i = 0; i < text_info->length; i++) {
         GlyphInfo *info = text_info->glyphs + i;
         if (info->starts_new_run) new_run = true;
@@ -3586,6 +3942,10 @@ static void render_and_combine_glyphs(RenderContext *state,
                 flags |= FILTER_FILL_IN_BORDER;
 
             if (new_run) {
+                flush_border3_box_run(state, current_info, &box_run, &offset, true);
+                memset(&box_run, 0, sizeof(box_run));
+                has_offset = false;
+                offset = (ASS_DVector) {0, 0};
                 if (nb_bitmaps >= text_info->max_bitmaps) {
                     size_t new_size = 2 * text_info->max_bitmaps;
                     if (!ASS_REALLOC_ARRAY(text_info->combined_bitmaps, new_size))
@@ -3666,44 +4026,121 @@ static void render_and_combine_glyphs(RenderContext *state,
             }
             assert(current_info);
 
-            ASS_Vector pos, pos_o;
+            ASS_Vector pos = {0, 0}, pos_o = {0, 0};
             info->pos.x = double_to_d6(device_x + d6_to_double(info->pos.x) * render_priv->par_scale_x);
             info->pos.y = double_to_d6(device_y) + info->pos.y;
-            get_bitmap_glyph(state, info, &current_info->leftmost_x, &pos, &pos_o,
-                             &offset, !current_info->bitmap_count, flags, &current_info->filter);
+            bool coalesce_box = (flags & FILTER_BORDER_STYLE_3) &&
+                (flags & (FILTER_NONZERO_BORDER | FILTER_NONZERO_SHADOW)) &&
+                info->frx == 0.0 && info->fry == 0.0 && info->frz == 0.0 &&
+                info->fax == 0.0 && info->fay == 0.0 &&
+                render_priv->par_scale_x != 0.0;
+            if (coalesce_box) {
+                double orig_sy = info->scale_y * info->scale_fix;
+                double check_bord_y = FFMAX(64.0,
+                    64.0 * info->border_y * state->border_scale_y * orig_sy);
+                double check_height = (info->asc + info->desc) * orig_sy;
+                if (!border3_box_y_outside_clip(state, info, &current_info->filter,
+                                                check_bord_y, check_height))
+                    coalesce_box = false;
+            }
+            double m1[3][3];
+            bool glyph_ok = get_bitmap_glyph(state, info, &current_info->leftmost_x, &pos, &pos_o,
+                                             &offset, !has_offset, flags, &current_info->filter,
+                                             coalesce_box, coalesce_box ? m1 : NULL);
+            if (glyph_ok)
+                has_offset = true;
 
-            if (!info->bm && !info->bm_o)
+            if (!coalesce_box) {
+                flush_border3_box_run(state, current_info, &box_run, &offset, false);
+                if (!info->bm && !info->bm_o)
+                    continue;
+                append_bitmap_ref(current_info, info->bm, info->bm_o, pos, pos_o);
+                continue;
+            }
+
+            if (info->bm)
+                append_bitmap_ref(current_info, info->bm, NULL, pos, pos);
+
+            if (!glyph_ok || box_run.covered_clip)
                 continue;
 
-            if (current_info->bitmap_count >= current_info->max_bitmap_count) {
-                if (!current_info->bitmaps) {
-                    BitmapRef *allocated = malloc(MAX_SUB_BITMAPS_INITIAL * sizeof(BitmapRef));
-                    if (!allocated)
-                        continue;
-                    allocated[0] = current_info->inline_bitmap;
-                    current_info->bitmaps = allocated;
-                    current_info->max_bitmap_count = MAX_SUB_BITMAPS_INITIAL;
-                } else {
-                    size_t new_size = 2 * current_info->max_bitmap_count;
-                    if (!ASS_REALLOC_ARRAY(current_info->bitmaps, new_size))
-                        continue;
+            ASS_DVector orig_scale = {
+                info->scale_x * info->scale_fix,
+                info->scale_y * info->scale_fix,
+            };
+            double bord_x = FFMAX(64.0,
+                64.0 * info->border_x * state->border_scale_x /
+                    render_priv->par_scale_x * orig_scale.x);
+            double bord_y = FFMAX(64.0,
+                64.0 * info->border_y * state->border_scale_y * orig_scale.y);
+            double width = (info->hspacing_scaled + info->advance.x) * orig_scale.x;
+            double height = (info->asc + info->desc) * orig_scale.y;
+            double u0 = info->shift.x - bord_x;
+            double u1 = info->shift.x + width + bord_x;
+            double offs_x = info->pos.x - info->shift.x * render_priv->par_scale_x;
+            double offs_y = info->pos.y - info->shift.y;
+            if (!isfinite(bord_x) || !isfinite(bord_y) || !isfinite(width) ||
+                !isfinite(height) || !isfinite(u0) || !isfinite(u1) || u1 <= u0)
+                continue;
 
-                    current_info->max_bitmap_count = new_size;
+            bool can_merge = box_run.active &&
+                info->border_x == box_run.first_ref->border_x &&
+                info->border_y == box_run.first_ref->border_y &&
+                info->scale_x == box_run.first_ref->scale_x &&
+                info->scale_y == box_run.first_ref->scale_y &&
+                info->scale_fix == box_run.first_ref->scale_fix &&
+                info->asc == box_run.first_ref->asc &&
+                info->desc == box_run.first_ref->desc &&
+                info->frz == box_run.first_ref->frz &&
+                info->fax == box_run.first_ref->fax &&
+                info->fay == box_run.first_ref->fay &&
+                info->shift.y == box_run.first_ref->shift.y &&
+                offs_x == box_run.offs_x &&
+                offs_y == box_run.offs_y &&
+                (u1 - u0) >= 256.0 &&
+                (box_run.first_u1 - box_run.first_u0) >= 256.0 &&
+                u0 <= box_run.max_u1 && u1 >= box_run.min_u0 &&
+                FFMAX(box_run.max_u1, u1) - FFMIN(box_run.min_u0, u0) <= (double) (OUTLINE_MAX / 2);
+
+            if (can_merge) {
+                if (u0 < box_run.min_u0) {
+                    box_run.min_u0 = u0;
+                    box_run.first_ref = info;
+                    memcpy(box_run.first_m1, m1, sizeof(m1));
+                    box_run.first_u0 = u0;
+                    box_run.first_u1 = u1;
+                }
+                if (u1 > box_run.max_u1) {
+                    box_run.max_u1 = u1;
+                    box_run.last_ref = info;
+                    memcpy(box_run.last_m1, m1, sizeof(m1));
+                    box_run.last_u0 = u0;
+                    box_run.last_u1 = u1;
+                }
+            } else {
+                flush_border3_box_run(state, current_info, &box_run, &offset, false);
+                if (!box_run.covered_clip) {
+                    box_run.active = true;
+                    box_run.first_ref = info;
+                    memcpy(box_run.first_m1, m1, sizeof(m1));
+                    box_run.first_u0 = u0;
+                    box_run.first_u1 = u1;
+                    box_run.last_ref = info;
+                    memcpy(box_run.last_m1, m1, sizeof(m1));
+                    box_run.last_u0 = u0;
+                    box_run.last_u1 = u1;
+                    box_run.offs_x = offs_x;
+                    box_run.offs_y = offs_y;
+                    box_run.bord_x = bord_x;
+                    box_run.bord_y = bord_y;
+                    box_run.height = height;
+                    box_run.min_u0 = u0;
+                    box_run.max_u1 = u1;
                 }
             }
-            BitmapRef *dst_ref = current_info->bitmaps ?
-                &current_info->bitmaps[current_info->bitmap_count] :
-                &current_info->inline_bitmap;
-            dst_ref->bm    = info->bm;
-            dst_ref->bm_o  = info->bm_o;
-            dst_ref->pos   = pos;
-            dst_ref->pos_o = pos_o;
-            current_info->bitmap_count++;
-
-            current_info->x = FFMIN(current_info->x, pos.x);
-            current_info->y = FFMIN(current_info->y, pos.y);
         }
     }
+    flush_border3_box_run(state, current_info, &box_run, &offset, true);
 
     for (int i = 0; i < nb_bitmaps; i++) {
         CombinedBitmapInfo *info = &combined_info[i];
