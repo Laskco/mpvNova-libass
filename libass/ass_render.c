@@ -92,6 +92,8 @@ static bool text_info_init(TextInfo* text_info)
     text_info->max_glyphs = MAX_GLYPHS_INITIAL;
     text_info->max_lines = MAX_LINES_INITIAL;
     text_info->n_bitmaps = 0;
+    text_info->bitmap_refs = NULL;
+    text_info->max_bitmap_refs = 0;
     text_info->combined_bitmaps = calloc(MAX_BITMAPS_INITIAL, sizeof(CombinedBitmapInfo));
     text_info->glyphs = calloc(MAX_GLYPHS_INITIAL, sizeof(GlyphInfo));
     text_info->event_text = calloc(MAX_GLYPHS_INITIAL, sizeof(FriBidiChar));
@@ -107,6 +109,7 @@ static bool text_info_init(TextInfo* text_info)
 
 static void text_info_done(TextInfo* text_info)
 {
+    free(text_info->bitmap_refs);
     free(text_info->glyphs);
     free(text_info->event_text);
     free(text_info->breaks);
@@ -3621,9 +3624,9 @@ struct composite_construct_ctx {
 };
 
 static bool composite_clip_moving(ASS_Renderer *r, const CombinedBitmapInfo *info,
+                                  const BitmapRef *bitmaps,
                                   int64_t x0, int64_t y0, int64_t x1, int64_t y1)
 {
-    const BitmapRef *bitmaps = info->bitmaps ? info->bitmaps : &info->inline_bitmap;
     const BitmapRef *first = &bitmaps[0];
     const BitmapRef *last = &bitmaps[info->bitmap_count - 1];
     uint64_t h = UINT64_C(1469598103934665603);
@@ -3662,6 +3665,7 @@ static bool composite_clip_moving(ASS_Renderer *r, const CombinedBitmapInfo *inf
 
 // Convert glyphs to bitmaps, combine them, apply blur, generate shadows.
 static void set_composite_viewport(RenderContext *state, CombinedBitmapInfo *info,
+                                    const BitmapRef *bitmaps,
                                     CompositeHashKey *key)
 {
     ASS_Renderer *renderer = state->renderer;
@@ -3713,8 +3717,7 @@ static void set_composite_viewport(RenderContext *state, CombinedBitmapInfo *inf
     }
     int64_t bx0 = INT64_MAX, by0 = INT64_MAX;
     int64_t bx1 = INT64_MIN, by1 = INT64_MIN;
-    const BitmapRef *bitmaps = info->bitmaps ? info->bitmaps : &info->inline_bitmap;
-    for (int i = 0; i < info->bitmap_count; i++) {
+    for (size_t i = 0; i < info->bitmap_count; i++) {
         const BitmapRef *ref = bitmaps + i;
         Bitmap *bm[2] = {ref->bm, ref->bm_o};
         ASS_Vector pos[2] = {ref->pos, ref->pos_o};
@@ -3763,7 +3766,7 @@ static void set_composite_viewport(RenderContext *state, CombinedBitmapInfo *inf
         (has_vector_clip || has_rect_clip) &&
         area <= 8.0 * 1024 * 1024;
     if ((clipped_worthwhile || giant_clip_guard) &&
-        composite_clip_moving(renderer, info, x0, y0, x1, y1)) {
+        composite_clip_moving(renderer, info, bitmaps, x0, y0, x1, y1)) {
         clipped_worthwhile = false;
         if (giant_clip_guard)
             giant_worthwhile = false;
@@ -3789,30 +3792,22 @@ typedef struct {
     double min_u0, max_u1;
 } Border3BoxRun;
 
-static void append_bitmap_ref(CombinedBitmapInfo *current_info,
+static void append_bitmap_ref(TextInfo *text_info,
+                              CombinedBitmapInfo *current_info,
+                              size_t *used_refs,
                               Bitmap *bm, Bitmap *bm_o,
                               ASS_Vector pos, ASS_Vector pos_o)
 {
     if (!bm && !bm_o)
         return;
-    if (current_info->bitmap_count >= current_info->max_bitmap_count) {
-        if (!current_info->bitmaps) {
-            BitmapRef *allocated = malloc(MAX_SUB_BITMAPS_INITIAL * sizeof(BitmapRef));
-            if (!allocated)
-                return;
-            allocated[0] = current_info->inline_bitmap;
-            current_info->bitmaps = allocated;
-            current_info->max_bitmap_count = MAX_SUB_BITMAPS_INITIAL;
-        } else {
-            size_t new_size = 2 * current_info->max_bitmap_count;
-            if (!ASS_REALLOC_ARRAY(current_info->bitmaps, new_size))
-                return;
-            current_info->max_bitmap_count = new_size;
-        }
+    if (*used_refs >= text_info->max_bitmap_refs) {
+        size_t new_size = text_info->max_bitmap_refs ?
+            2 * text_info->max_bitmap_refs : MAX_SUB_BITMAPS_INITIAL;
+        if (!ASS_REALLOC_ARRAY(text_info->bitmap_refs, new_size))
+            return;
+        text_info->max_bitmap_refs = new_size;
     }
-    BitmapRef *dst_ref = current_info->bitmaps ?
-        &current_info->bitmaps[current_info->bitmap_count] :
-        &current_info->inline_bitmap;
+    BitmapRef *dst_ref = &text_info->bitmap_refs[(*used_refs)++];
     dst_ref->bm    = bm;
     dst_ref->bm_o  = bm_o;
     dst_ref->pos   = pos;
@@ -3825,6 +3820,7 @@ static void append_bitmap_ref(CombinedBitmapInfo *current_info,
 
 static bool emit_border3_box_span(RenderContext *state,
                                   CombinedBitmapInfo *current_info,
+                                  size_t *used_refs,
                                   const GlyphInfo *ref,
                                   const double ref_m1[3][3],
                                   double bord_y, double height,
@@ -3894,7 +3890,7 @@ static bool emit_border3_box_span(RenderContext *state,
     if (!bm_o || !bm_o->buffer)
         return false;
 
-    append_bitmap_ref(current_info, NULL, bm_o, pos_o, pos_o);
+    append_bitmap_ref(&state->text_info, current_info, used_refs, NULL, bm_o, pos_o, pos_o);
     *emitted_any = true;
     if (covers)
         *covered_clip = true;
@@ -3903,6 +3899,7 @@ static bool emit_border3_box_span(RenderContext *state,
 
 static void flush_border3_box_run(RenderContext *state,
                                   CombinedBitmapInfo *current_info,
+                                  size_t *used_refs,
                                   Border3BoxRun *run,
                                   const ASS_DVector *offset,
                                   bool is_final_for_run)
@@ -3920,7 +3917,7 @@ static void flush_border3_box_run(RenderContext *state,
     // Emit the exact leftmost box first so its subpixel left edge matches stock
     // libass bit-for-bit; if it already saturates the entire padded clip window,
     // skip the interior bridge and rightmost box completely.
-    emit_border3_box_span(state, current_info, run->first_ref, run->first_m1,
+    emit_border3_box_span(state, current_info, used_refs, run->first_ref, run->first_m1,
                           run->bord_y, run->height, run->first_u0, run->first_u1,
                           offset, first_single, &run->emitted_any, &run->covered_clip);
     if (same_box || run->covered_clip)
@@ -3937,7 +3934,7 @@ static void flush_border3_box_run(RenderContext *state,
         if (bridge_u1 > run->last_u1 - 128.0)
             bridge_u1 = run->last_u1 - 128.0;
         if (bridge_u1 > bridge_u0) {
-            emit_border3_box_span(state, current_info, run->first_ref, run->first_m1,
+            emit_border3_box_span(state, current_info, used_refs, run->first_ref, run->first_m1,
                                   run->bord_y, run->height, bridge_u0, bridge_u1,
                                   offset, false, &run->emitted_any, &run->covered_clip);
             if (run->covered_clip)
@@ -3945,7 +3942,7 @@ static void flush_border3_box_run(RenderContext *state,
         }
     }
 
-    emit_border3_box_span(state, current_info, run->last_ref, run->last_m1,
+    emit_border3_box_span(state, current_info, used_refs, run->last_ref, run->last_m1,
                           run->bord_y, run->height, run->last_u0, run->last_u1,
                           offset, false, &run->emitted_any, &run->covered_clip);
 }
@@ -3995,6 +3992,7 @@ static void render_and_combine_glyphs(RenderContext *state,
     int left = render_priv->settings.left_margin;
     device_x = (device_x - left) * render_priv->par_scale_x + left;
     unsigned nb_bitmaps = 0;
+    size_t used_refs = 0;
     bool new_run = true;
     bool has_offset = false;
     CombinedBitmapInfo *combined_info = text_info->combined_bitmaps;
@@ -4048,7 +4046,7 @@ static void render_and_combine_glyphs(RenderContext *state,
                 flags |= FILTER_FILL_IN_BORDER;
 
             if (new_run) {
-                flush_border3_box_run(state, current_info, &box_run, &offset, true);
+                flush_border3_box_run(state, current_info, &used_refs, &box_run, &offset, true);
                 memset(&box_run, 0, sizeof(box_run));
                 has_offset = false;
                 offset = (ASS_DVector) {0, 0};
@@ -4124,8 +4122,7 @@ static void render_and_combine_glyphs(RenderContext *state,
                 current_info->image = NULL;
 
                 current_info->bitmap_count = 0;
-                current_info->bitmaps = NULL;
-                current_info->max_bitmap_count = 1;
+                current_info->bitmap_offset = used_refs;
 
                 nb_bitmaps++;
                 new_run = false;
@@ -4157,15 +4154,15 @@ static void render_and_combine_glyphs(RenderContext *state,
                 has_offset = true;
 
             if (!coalesce_box) {
-                flush_border3_box_run(state, current_info, &box_run, &offset, false);
+                flush_border3_box_run(state, current_info, &used_refs, &box_run, &offset, false);
                 if (!info->bm && !info->bm_o)
                     continue;
-                append_bitmap_ref(current_info, info->bm, info->bm_o, pos, pos_o);
+                append_bitmap_ref(text_info, current_info, &used_refs, info->bm, info->bm_o, pos, pos_o);
                 continue;
             }
 
             if (info->bm)
-                append_bitmap_ref(current_info, info->bm, NULL, pos, pos);
+                append_bitmap_ref(text_info, current_info, &used_refs, info->bm, NULL, pos, pos);
 
             if (!glyph_ok || box_run.covered_clip)
                 continue;
@@ -4224,7 +4221,7 @@ static void render_and_combine_glyphs(RenderContext *state,
                     box_run.last_u1 = u1;
                 }
             } else {
-                flush_border3_box_run(state, current_info, &box_run, &offset, false);
+                flush_border3_box_run(state, current_info, &used_refs, &box_run, &offset, false);
                 if (!box_run.covered_clip) {
                     box_run.active = true;
                     box_run.first_ref = info;
@@ -4246,21 +4243,19 @@ static void render_and_combine_glyphs(RenderContext *state,
             }
         }
     }
-    flush_border3_box_run(state, current_info, &box_run, &offset, true);
+    flush_border3_box_run(state, current_info, &used_refs, &box_run, &offset, true);
 
-    for (int i = 0; i < nb_bitmaps; i++) {
+    for (unsigned i = 0; i < nb_bitmaps; i++) {
         CombinedBitmapInfo *info = &combined_info[i];
-        if (!info->bitmap_count) {
-            free(info->bitmaps);
+        if (!info->bitmap_count)
             continue;
-        }
 
         if (info->effect_type == EF_KARAOKE_KF)
             info->effect_timing = lround(d6_to_double(info->leftmost_x) +
                 d6_to_double(info->effect_timing) * render_priv->par_scale_x);
 
-        BitmapRef *bitmaps = info->bitmaps ? info->bitmaps : &info->inline_bitmap;
-        for (int j = 0; j < info->bitmap_count; j++) {
+        BitmapRef *bitmaps = &text_info->bitmap_refs[info->bitmap_offset];
+        for (size_t j = 0; j < info->bitmap_count; j++) {
             bitmaps[j].pos.x -= info->x;
             bitmaps[j].pos.y -= info->y;
             bitmaps[j].pos_o.x -= info->x;
@@ -4270,13 +4265,13 @@ static void render_and_combine_glyphs(RenderContext *state,
         CompositeHashKey key = {0};
         key.filter = info->filter;
         key.bitmap_count = info->bitmap_count;
-        if (!info->bitmaps) {
+        if (info->bitmap_count == 1) {
             key.bitmaps = NULL;
-            key.single_bitmap = info->inline_bitmap;
+            key.single_bitmap = bitmaps[0];
         } else {
-            key.bitmaps = info->bitmaps;
+            key.bitmaps = bitmaps;
         }
-        set_composite_viewport(state, info, &key);
+        set_composite_viewport(state, info, bitmaps, &key);
         int fl = key.filter.flags;
         bool try_shadow_base = (fl & FILTER_NONZERO_SHADOW) &&
             !(fl & FILTER_BORDER_STYLE_3) &&
@@ -4288,9 +4283,7 @@ static void render_and_combine_glyphs(RenderContext *state,
             val = ass_cache_get(render_priv->cache.composite_cache, &key, &ctx);
         } else {
             val = ass_cache_find(render_priv->cache.composite_cache, &key);
-            if (val) {
-                free(info->bitmaps);
-            } else {
+            if (!val) {
                 struct composite_construct_ctx ctx = { render_priv, NULL };
                 CompositeHashKey base_key = key;
                 base_key.filter.flags = fl & ~(FILTER_NONZERO_SHADOW | FILTER_FILL_IN_SHADOW);
@@ -4299,20 +4292,9 @@ static void render_and_combine_glyphs(RenderContext *state,
                 base_key.filter.shadow = (ASS_Vector) {0, 0};
                 ctx.base = ass_cache_find(render_priv->cache.composite_cache, &base_key);
                 if (!ctx.base) {
-                    bool base_ok = true;
-                    if (key.bitmaps) {
-                        base_key.bitmaps = malloc(key.bitmap_count * sizeof(BitmapRef));
-                        if (base_key.bitmaps)
-                            memcpy(base_key.bitmaps, key.bitmaps,
-                                   key.bitmap_count * sizeof(BitmapRef));
-                        else
-                            base_ok = false;
-                    }
-                    if (base_ok) {
-                        struct composite_construct_ctx base_ctx = { render_priv, NULL };
-                        ctx.base = ass_cache_get(render_priv->cache.composite_cache,
-                                                 &base_key, &base_ctx);
-                    }
+                    struct composite_construct_ctx base_ctx = { render_priv, NULL };
+                    ctx.base = ass_cache_get(render_priv->cache.composite_cache,
+                                             &base_key, &base_ctx);
                 }
                 val = ass_cache_get(render_priv->cache.composite_cache, &key, &ctx);
             }

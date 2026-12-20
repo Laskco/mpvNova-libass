@@ -24,35 +24,10 @@
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
-#ifdef _MSC_VER
-#include <intrin.h>
-#pragma intrinsic(_BitScanReverse)
-#endif
 
 #include "ass_utils.h"
 #include "ass_outline.h"
 #include "ass_rasterizer.h"
-
-
-
-static inline int ilog2(uint32_t n)
-{
-#if defined(__GNUC__) || defined(__clang__)
-    return __builtin_clz(n) ^ 31;
-#elif defined(_MSC_VER)
-    unsigned long res;
-    _BitScanReverse(&res, n);
-    return res;
-#else
-    int res = 0;
-    for (int ord = 16; ord; ord /= 2)
-        if (n >= ((uint32_t) 1 << ord)) {
-            res += ord;
-            n >>= ord;
-        }
-    return res;
-#endif
-}
 
 
 bool ass_rasterizer_init(const BitmapEngine *engine, RasterizerData *rst, int outline_error)
@@ -198,7 +173,7 @@ static inline void normalize_line(struct segment *line)
 #if defined(__GNUC__) || defined(__clang__)
     int shift = __builtin_clz(max_ab) - 1;
 #else
-    int shift = 30 - ilog2(max_ab);
+    int shift = 30 - ass_ilog2(max_ab);
 #endif
     max_ab <<= shift + 1;
     line->a = (int32_t) ((uint32_t) a << shift);
@@ -313,7 +288,7 @@ ASS_ALWAYS_INLINE bool add_line_bbox(RasterizerData *rst, ASS_Vector pt0, ASS_Ve
         int32_t abs_a = y < 0 ? -y : y;
         int32_t abs_b = x < 0 ? -x : x;
         uint32_t max_ab = (uint32_t) (abs_a > abs_b ? abs_a : abs_b);
-        int shift = 30 - ilog2(max_ab);
+        int shift = 30 - ass_ilog2(max_ab);
         max_ab <<= shift + 1;
         line->a = (int32_t) ((uint32_t) y << shift);
         line->b = (int32_t) ((uint32_t) (-x) << shift);
@@ -1922,7 +1897,7 @@ static bool rasterizer_fill_level(const BitmapEngine *engine, RasterizerData *rs
     size_t n_next0[2], n_next1[2];
     int winding1[2] = { winding[0], winding[1] };
     if (width > height) {
-        width = 1 << ilog2(width - 1);
+        width = 1 << ass_ilog2(width - 1);
         width1 -= width;
         x1 += width;
         if (!clip)
@@ -1937,7 +1912,7 @@ static bool rasterizer_fill_level(const BitmapEngine *engine, RasterizerData *rs
                             dst0, n_next0, dst1, n_next1,
                             winding1, (int32_t) width << 6);
     } else {
-        height = 1 << ilog2(height - 1);
+        height = 1 << ass_ilog2(height - 1);
         height1 -= height;
         y1 += height;
         if (!clip)

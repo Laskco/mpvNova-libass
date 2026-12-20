@@ -115,9 +115,10 @@ enum {
     FILTER_FILL_IN_BORDER = 0x10,
 };
 
-// ass_cache_get() takes ownership of the bitmaps array when non-NULL and either
-// frees it or persists it in the item key. For single-bitmap runs, bitmaps may
-// be NULL with the sole entry stored inline in single_bitmap.
+// On calls to ass_cache_get(), bitmaps is a non-owning view when non-NULL;
+// the array is duplicated on insertion and its copy is freed when the entry
+// is destroyed. For single-bitmap runs, bitmaps may be NULL with the sole
+// entry stored inline in single_bitmap.
 typedef struct {
     FilterDesc filter;
     size_t bitmap_count;
