@@ -338,7 +338,7 @@ static inline void release_image_priv(ASS_ImagePriv *priv)
 static ASS_Image *my_draw_bitmap(ASS_Renderer *render_priv,
                                  unsigned char *bitmap, int bitmap_w,
                                  int bitmap_h, int stride, int dst_x,
-                                 int dst_y, uint32_t color,
+                                 int dst_y, uint32_t color, unsigned type,
                                  CompositeHashValue *source)
 {
     ASS_ImagePriv *img = alloc_image_priv(render_priv);
@@ -355,6 +355,7 @@ static ASS_Image *my_draw_bitmap(ASS_Renderer *render_priv,
     img->result.color = color;
     img->result.dst_x = dst_x;
     img->result.dst_y = dst_y;
+    img->result.type = type;
 
     img->source = source;
     ass_cache_inc_ref(source);
@@ -534,9 +535,8 @@ static ASS_Image **render_glyph_i(RenderContext *state,
             if (lbrk > r[j].x1) lbrk = r[j].x1;
             img = my_draw_bitmap(state->renderer, bm->buffer + r[j].y0 * bm->stride + r[j].x0,
                                  lbrk - r[j].x0, r[j].y1 - r[j].y0, bm->stride,
-                                 dst_x + r[j].x0, dst_y + r[j].y0, color, source);
+                                 dst_x + r[j].x0, dst_y + r[j].y0, color, type, source);
             if (!img) break;
-            img->type = type;
             *tail = img;
             tail = &img->next;
         }
@@ -544,9 +544,8 @@ static ASS_Image **render_glyph_i(RenderContext *state,
             if (lbrk < r[j].x0) lbrk = r[j].x0;
             img = my_draw_bitmap(state->renderer, bm->buffer + r[j].y0 * bm->stride + lbrk,
                                  r[j].x1 - lbrk, r[j].y1 - r[j].y0, bm->stride,
-                                 dst_x + lbrk, dst_y + r[j].y0, color2, source);
+                                 dst_x + lbrk, dst_y + r[j].y0, color2, type, source);
             if (!img) break;
-            img->type = type;
             *tail = img;
             tail = &img->next;
         }
@@ -621,9 +620,8 @@ render_glyph(RenderContext *state, Bitmap *bm, int dst_x, int dst_y,
             brk = b_x1;
         img = my_draw_bitmap(render_priv, bm->buffer + bm->stride * b_y0 + b_x0,
                              brk - b_x0, b_y1 - b_y0, bm->stride,
-                             dst_x + b_x0, dst_y + b_y0, color, source);
+                             dst_x + b_x0, dst_y + b_y0, color, type, source);
         if (!img) return tail;
-        img->type = type;
         *tail = img;
         tail = &img->next;
     }
@@ -632,9 +630,8 @@ render_glyph(RenderContext *state, Bitmap *bm, int dst_x, int dst_y,
             brk = b_x0;
         img = my_draw_bitmap(render_priv, bm->buffer + bm->stride * b_y0 + brk,
                              b_x1 - brk, b_y1 - b_y0, bm->stride,
-                             dst_x + brk, dst_y + b_y0, color2, source);
+                             dst_x + brk, dst_y + b_y0, color2, type, source);
         if (!img) return tail;
-        img->type = type;
         *tail = img;
         tail = &img->next;
     }
@@ -1064,12 +1061,12 @@ static ASS_Image *clip_sparse_strips(ASS_Renderer *render_priv, ASS_Image *cur,
         if (priv->source &&
             clip_mask_preserves_src(s_ptr, cur->stride, m_ptr, mask_stride, sw, sh, false)) {
             img = my_draw_bitmap(render_priv, (unsigned char *) s_ptr, sw, sh, cur->stride,
-                                 left + r.x_min, top + r.y_min, cur->color, priv->source);
+                                 left + r.x_min, top + r.y_min, cur->color, cur->type, priv->source);
         } else {
             unsigned stride = ass_align(align, sw);
             uint8_t *buf = ass_aligned_alloc(align, (size_t) stride * sh + align, false);
             img = buf ? my_draw_bitmap(render_priv, buf, sw, sh, stride, left + r.x_min,
-                                       top + r.y_min, cur->color, NULL) : NULL;
+                                       top + r.y_min, cur->color, cur->type, NULL) : NULL;
             if (img)
                 engine->mul_bitmaps(buf, stride, s_ptr, cur->stride, m_ptr, mask_stride, sw, sh);
         }
@@ -1077,7 +1074,6 @@ static ASS_Image *clip_sparse_strips(ASS_Renderer *render_priv, ASS_Image *cur,
             while (first) first = ass_free_image(first);
             return NULL;
         }
-        img->type = cur->type;
         img->next = NULL;
         if (last) last->next = img;
         else first = img;
@@ -1730,13 +1726,17 @@ size_t ass_outline_construct(void *key, void *value, void *priv)
     case OUTLINE_GLYPH:
         {
             GlyphHashKey *k = &outline_key->u.glyph;
+            FT_Face face = k->font->faces[k->face_index];
+            FT_Face primary_face = k->font->faces[0];
+            // Keep underlines and strikethroughs continuous across fallback glyphs.
+            if (face != primary_face && (k->flags & (DECO_UNDERLINE | DECO_STRIKETHROUGH)))
+                ass_font_set_size(k->font, 0, k->size);
             ass_font_set_size(k->font, k->face_index, k->size);
             if (!ass_font_get_glyph(k->font, k->face_index, k->glyph_index,
                                     render_priv->settings.hinting))
                 return base_size;
             if (!ass_get_glyph_outline(&v->outline[0], &v->advance,
-                                       k->font->faces[k->face_index],
-                                       k->flags))
+                                       face, primary_face, k->flags))
                 return base_size;
             ass_font_get_asc_desc(k->font, k->face_index,
                                   &v->asc, &v->desc);
@@ -1879,7 +1879,7 @@ static void calc_transform_matrix(RenderContext *state,
 
     double scale_x = dist * render_priv->par_scale_x;
     double offs_x = info->pos.x - info->shift.x * render_priv->par_scale_x;
-    double offs_y = info->pos.y - info->shift.y;
+    double offs_y = (double) info->pos.y - info->shift.y;
     for (int i = 0; i < 3; i++) {
         m[0][i] = z4[i] * offs_x + x4[i] * scale_x;
         m[1][i] = z4[i] * offs_y + y3[i] * dist;
@@ -2411,8 +2411,8 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
                 render_priv->par_scale_x,
             64 * info->border_y * state->border_scale_y,
         };
-        double width = info->hspacing_scaled + info->advance.x;
-        double height = info->asc + info->desc;
+        double width = (double) info->hspacing_scaled + info->advance.x;
+        double height = (double) info->asc + info->desc;
 
         ASS_DVector orig_scale;
         orig_scale.x = info->scale_x * info->scale_fix;
@@ -2907,8 +2907,8 @@ wrap_lines_naive(RenderContext *state, double max_text_width, char *unibrks)
     for (int i = 0; i < text_info->length; ++i) {
         GlyphInfo *cur = text_info->glyphs + i;
         int break_at = -1;
-        double s_offset = d6_to_double(s1->bbox.x_min + s1->pos.x);
-        double len = d6_to_double(cur->bbox.x_max + cur->pos.x) - s_offset;
+        double s_offset = d6_to_double(s1->bbox.x_min) + d6_to_double(s1->pos.x);
+        double len = d6_to_double(cur->bbox.x_max) + d6_to_double(cur->pos.x) - s_offset;
 
         if (FORCEBREAK(cur->symbol, i)) {
             break_type = 2;
@@ -2934,8 +2934,9 @@ wrap_lines_naive(RenderContext *state, double max_text_width, char *unibrks)
                 // Try to raise the maximum number of lines
                 bool success = false;
                 if (text_info->max_lines <= INT_MAX / 2) {
-                    text_info->max_lines *= 2;
-                    success = ASS_REALLOC_ARRAY(text_info->lines, text_info->max_lines);
+                    success = ASS_REALLOC_ARRAY(text_info->lines, 2 * text_info->max_lines);
+                    if (success)
+                        text_info->max_lines *= 2;
                 }
                 // If realloc fails it's screwed and due to error-info not propagating (FIXME),
                 // the best we can do is to avoid UB by discarding the previous break
@@ -3016,18 +3017,14 @@ wrap_lines_rebalance(RenderContext *state, double max_text_width, char *unibrks)
 
                     GlyphInfo *e2 = rewind_trailing_spaces(s2, s3);
 
-                    l1 = d6_to_double(
-                        (e1_old->bbox.x_max + e1_old->pos.x) -
-                        (s1->bbox.x_min + s1->pos.x));
-                    l2 = d6_to_double(
-                        (e2->bbox.x_max + e2->pos.x) -
-                        (s2->bbox.x_min + s2->pos.x));
-                    l1_new = d6_to_double(
-                        (e1->bbox.x_max + e1->pos.x) -
-                        (s1->bbox.x_min + s1->pos.x));
-                    l2_new = d6_to_double(
-                        (e2->bbox.x_max + e2->pos.x) -
-                        (w->bbox.x_min + w->pos.x));
+                    l1 = d6_to_double(e1_old->bbox.x_max) + d6_to_double(e1_old->pos.x) -
+                         d6_to_double(s1->bbox.x_min) - d6_to_double(s1->pos.x);
+                    l2 = d6_to_double(e2->bbox.x_max) + d6_to_double(e2->pos.x) -
+                         d6_to_double(s2->bbox.x_min) - d6_to_double(s2->pos.x);
+                    l1_new = d6_to_double(e1->bbox.x_max) + d6_to_double(e1->pos.x) -
+                             d6_to_double(s1->bbox.x_min) - d6_to_double(s1->pos.x);
+                    l2_new = d6_to_double(e2->bbox.x_max) + d6_to_double(e2->pos.x) -
+                             d6_to_double(w->bbox.x_min) - d6_to_double(w->pos.x);
 
                     if (DIFF(l1_new, l2_new) < DIFF(l1, l2)) {
                         w->linebreak = 1;
@@ -3259,7 +3256,7 @@ static bool parse_events(RenderContext *state, ASS_Event *event)
             break;
 
         // face could have been changed in get_next_char
-        if (!state->font)
+        if (!state->font && !drawing_text.str)
             goto fail;
 
         if (text_info->length >= text_info->max_glyphs) {
@@ -3313,7 +3310,7 @@ static bool parse_events(RenderContext *state, ASS_Event *event)
         info->bold = state->bold;
         info->italic = state->italic;
         info->flags = state->flags;
-        if (info->font->desc.vertical && code >= VERTICAL_LOWER_BOUND)
+        if (info->font && info->font->desc.vertical && code >= VERTICAL_LOWER_BOUND)
             info->flags |= DECO_ROTATE;
         info->frx = state->frx;
         info->fry = state->fry;
@@ -3375,7 +3372,7 @@ static void retrieve_glyphs(RenderContext *state)
         }
 
         // add horizontal letter spacing
-        info->cluster_advance.x += info->hspacing_scaled;
+        info->cluster_advance.x += (uint32_t) info->hspacing_scaled;
     }
 }
 
@@ -3390,14 +3387,14 @@ static void preliminary_layout(RenderContext *state)
             info->pos.x = cluster_pen.x;
             info->pos.y = cluster_pen.y;
 
-            cluster_pen.x += info->advance.x;
-            cluster_pen.y += info->advance.y;
+            cluster_pen.x += (uint32_t) info->advance.x;
+            cluster_pen.y += (uint32_t) info->advance.y;
 
             info = info->next;
         } while (info);
         info = state->text_info.glyphs + i;
-        pen.x += info->cluster_advance.x;
-        pen.y += info->cluster_advance.y;
+        pen.x += (uint32_t) info->cluster_advance.x;
+        pen.y += (uint32_t) info->cluster_advance.y;
     }
 }
 
@@ -3421,21 +3418,21 @@ static void reorder_text(RenderContext *state)
         GlyphInfo *info = text_info->glyphs + cmap[i];
         if (text_info->glyphs[i].linebreak) {
             pen.x = 0;
-            pen.y += double_to_d6(text_info->lines[lineno-1].desc);
-            pen.y += double_to_d6(text_info->lines[lineno].asc);
-            pen.y += double_to_d6(render_priv->settings.line_spacing);
+            pen.y += (uint32_t) double_to_d6(text_info->lines[lineno-1].desc);
+            pen.y += (uint32_t) double_to_d6(text_info->lines[lineno].asc);
+            pen.y += (uint32_t) double_to_d6(render_priv->settings.line_spacing);
             lineno++;
         }
         if (info->skip)
             continue;
         ASS_Vector cluster_pen = pen;
-        pen.x += info->cluster_advance.x;
-        pen.y += info->cluster_advance.y;
+        pen.x += (uint32_t) info->cluster_advance.x;
+        pen.y += (uint32_t) info->cluster_advance.y;
         while (info) {
-            info->pos.x = info->offset.x + cluster_pen.x;
-            info->pos.y = info->offset.y + cluster_pen.y;
-            cluster_pen.x += info->advance.x;
-            cluster_pen.y += info->advance.y;
+            info->pos.x = info->offset.x + (uint32_t) cluster_pen.x;
+            info->pos.y = info->offset.y + (uint32_t) cluster_pen.y;
+            cluster_pen.x += (uint32_t) info->advance.x;
+            cluster_pen.y += (uint32_t) info->advance.y;
             info = info->next;
         }
     }
@@ -3461,8 +3458,8 @@ static void apply_baseline_shear(RenderContext *state)
             continue;
         double fay = info->fay / info->scale_x * info->scale_y;
         for (GlyphInfo *cur = info; cur; cur = cur->next) {
-            cur->pos.y += shear + fay * cur->offset.x;
-            shear += fay * cur->advance.x;
+            cur->pos.y = dtoi32(cur->pos.y + (shear + fay * cur->offset.x));
+            shear = dtoi32(shear + fay * cur->advance.x);
         }
     }
 }
@@ -3524,7 +3521,7 @@ static void align_lines(RenderContext *state, double max_text_width)
             for (j = last_break + 1; j < i; ++j) {
                 GlyphInfo *info = glyphs + j;
                 while (info) {
-                    info->pos.x += double_to_d6(shift);
+                    info->pos.x += (uint32_t) double_to_d6(shift);
                     info = info->next;
                 }
             }
@@ -3557,10 +3554,10 @@ static void calculate_rotation_params(RenderContext *state, ASS_DRect *bbox,
     for (int i = 0; i < text_info->length; i++) {
         GlyphInfo *info = text_info->glyphs + i;
         while (info) {
-            info->shift.x = info->pos.x + double_to_d6(device_x - center.x +
+            info->shift.x = (uint32_t) info->pos.x + double_to_d6(device_x - center.x +
                     info->shadow_x * state->border_scale_x /
                     render_priv->par_scale_x);
-            info->shift.y = info->pos.y + double_to_d6(device_y - center.y +
+            info->shift.y = (uint32_t) info->pos.y + double_to_d6(device_y - center.y +
                     info->shadow_y * state->border_scale_y);
             info = info->next;
         }
@@ -4131,7 +4128,7 @@ static void render_and_combine_glyphs(RenderContext *state,
 
             ASS_Vector pos = {0, 0}, pos_o = {0, 0};
             info->pos.x = double_to_d6(device_x + d6_to_double(info->pos.x) * render_priv->par_scale_x);
-            info->pos.y = double_to_d6(device_y) + info->pos.y;
+            info->pos.y = double_to_d6(device_y) + (uint32_t) info->pos.y;
             bool coalesce_box = (flags & FILTER_BORDER_STYLE_3) &&
                 (flags & (FILTER_NONZERO_BORDER | FILTER_NONZERO_SHADOW)) &&
                 info->frx == 0.0 && info->fry == 0.0 && info->frz == 0.0 &&
@@ -4141,7 +4138,7 @@ static void render_and_combine_glyphs(RenderContext *state,
                 double orig_sy = info->scale_y * info->scale_fix;
                 double check_bord_y = FFMAX(64.0,
                     64.0 * info->border_y * state->border_scale_y * orig_sy);
-                double check_height = (info->asc + info->desc) * orig_sy;
+                double check_height = ((double) info->asc + info->desc) * orig_sy;
                 if (!border3_box_y_outside_clip(state, info, &current_info->filter,
                                                 check_bord_y, check_height))
                     coalesce_box = false;
@@ -4176,12 +4173,12 @@ static void render_and_combine_glyphs(RenderContext *state,
                     render_priv->par_scale_x * orig_scale.x);
             double bord_y = FFMAX(64.0,
                 64.0 * info->border_y * state->border_scale_y * orig_scale.y);
-            double width = (info->hspacing_scaled + info->advance.x) * orig_scale.x;
-            double height = (info->asc + info->desc) * orig_scale.y;
+            double width = ((double) info->hspacing_scaled + info->advance.x) * orig_scale.x;
+            double height = ((double) info->asc + info->desc) * orig_scale.y;
             double u0 = info->shift.x - bord_x;
             double u1 = info->shift.x + width + bord_x;
             double offs_x = info->pos.x - info->shift.x * render_priv->par_scale_x;
-            double offs_y = info->pos.y - info->shift.y;
+            double offs_y = (double) info->pos.y - info->shift.y;
             if (!isfinite(bord_x) || !isfinite(bord_y) || !isfinite(width) ||
                 !isfinite(height) || !isfinite(u0) || !isfinite(u1) || u1 <= u0)
                 continue;
@@ -4786,7 +4783,7 @@ static void add_background(RenderContext *state, EventImages *event_images)
     uint32_t clr = state->c[3];
     ass_apply_fade(&clr, state->fade);
     ASS_Image *img = my_draw_bitmap(render_priv, nbuffer, w, h, w, left, top,
-                                    clr, NULL);
+                                    clr, IMAGE_TYPE_SHADOW, NULL);
     if (img) {
         img->next = event_images->imgs;
         event_images->imgs = img;
@@ -7121,6 +7118,19 @@ static ASS_Image *ass_free_image(ASS_Image *img) {
     return next;
 }
 
+static bool ensure_eimg_capacity(ASS_Renderer *priv, int cnt)
+{
+    if (cnt < priv->eimg_size)
+        return true;
+    if (priv->eimg_size > INT_MAX / 2)
+        return false;
+    int eimg_size = FFMAX(100, 2 * priv->eimg_size);
+    if (!ASS_REALLOC_ARRAY(priv->eimg, eimg_size))
+        return false;
+    priv->eimg_size = eimg_size;
+    return true;
+}
+
 /**
  * \brief render a frame
  * \param priv library handle
@@ -7158,12 +7168,8 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
         if (serial_active >= 0 && serial_active <= 256) {
             for (int k = 0; k < serial_active; k++) {
                 ASS_Event *event = track->events + serial_events[k];
-                if (cnt >= priv->eimg_size) {
-                    priv->eimg_size += 100;
-                    priv->eimg =
-                        realloc(priv->eimg,
-                                priv->eimg_size * sizeof(EventImages));
-                }
+                if (!ensure_eimg_capacity(priv, cnt))
+                    break;
                 if (ass_render_event(&priv->state, event, priv->eimg + cnt))
                     cnt++;
             }
@@ -7174,7 +7180,8 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
             ASS_ParserPriv *pp = track->parser_priv;
             if (pp && pp->block_indexed_events == track->n_events && track->n_events >= 256) {
                 int n_blocks = (track->n_events + ASS_EVENT_BLOCK_SIZE - 1) >> ASS_EVENT_BLOCK_SHIFT;
-                for (int b = 0; b < n_blocks; b++) {
+                bool oom = false;
+                for (int b = 0; b < n_blocks && !oom; b++) {
                     if (now < pp->block_min_start[b] || now >= pp->block_max_end[b])
                         continue;
                     int i0 = b << ASS_EVENT_BLOCK_SHIFT;
@@ -7185,11 +7192,9 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
                             && (now < (event->Start + event->Duration))) {
                             if (event_in_transparent_plateau(priv, event, now))
                                 continue;
-                            if (cnt >= priv->eimg_size) {
-                                priv->eimg_size += 100;
-                                priv->eimg =
-                                    realloc(priv->eimg,
-                                            priv->eimg_size * sizeof(EventImages));
+                            if (!ensure_eimg_capacity(priv, cnt)) {
+                                oom = true;
+                                break;
                             }
                             if (ass_render_event(&priv->state, event, priv->eimg + cnt))
                                 cnt++;
@@ -7203,12 +7208,8 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
                         && (now < (event->Start + event->Duration))) {
                         if (event_in_transparent_plateau(priv, event, now))
                             continue;
-                        if (cnt >= priv->eimg_size) {
-                            priv->eimg_size += 100;
-                            priv->eimg =
-                                realloc(priv->eimg,
-                                        priv->eimg_size * sizeof(EventImages));
-                        }
+                        if (!ensure_eimg_capacity(priv, cnt))
+                            break;
                         if (ass_render_event(&priv->state, event, priv->eimg + cnt))
                             cnt++;
                     }

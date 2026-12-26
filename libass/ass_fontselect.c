@@ -383,6 +383,7 @@ error:
 
     info->families = info->fullnames = NULL;
     info->n_family = info->n_fullname = 0;
+    info->postscript_name = NULL;
 
     return false;
 }
@@ -486,13 +487,12 @@ ass_font_provider_add_font(ASS_FontProvider *provider,
 
     // check size
     if (selector->n_font >= selector->alloc_font) {
-        if (selector->alloc_font > INT_MAX / 2) goto error;
-        int capacity = FFMAX(1, 2 * selector->alloc_font);
-        ASS_FontInfo *fonts = ass_realloc_array(selector->font_infos,
-                capacity, sizeof(*fonts));
-        if (!fonts) goto error;
-        selector->font_infos = fonts;
-        selector->alloc_font = capacity;
+        if (selector->alloc_font > INT_MAX / 2)
+            goto error;
+        int alloc_font = FFMAX(1, 2 * selector->alloc_font);
+        if (!ASS_REALLOC_ARRAY(selector->font_infos, alloc_font))
+            goto error;
+        selector->alloc_font = alloc_font;
     }
 
     // copy over metadata
